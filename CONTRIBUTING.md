@@ -179,9 +179,9 @@ localpdfvault/
 │   ├── models/
 │   │   └── __init__.py          # Pydantic request/response models
 │   ├── services/
-│   │   ├── scanner.py           # PDFScanner - scanning + processing
+│   │   ├── scanner.py           # Finds PDFs, reads one PDF
 │   │   ├── vision.py            # VisionAnalyzer - Ollama integration
-│   │   └── watcher.py           # FileWatcher - auto-reindex
+│   │   └── indexer.py           # Background indexing
 │   └── web/
 │       ├── __init__.py          # Flask app factory
 │       └── routes/

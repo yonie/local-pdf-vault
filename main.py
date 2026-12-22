@@ -9,35 +9,29 @@ Author: yonie (https://github.com/yonie)
 """
 
 import logging
-import sys
+
+from src.config import settings
+from src.web import create_app
 
 # Configure logging
 logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    level=settings.log_level,
+    format='%(asctime)s %(levelname)-7s %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S',
 )
+# Per-connection chatter, also at DEBUG
+logging.getLogger('urllib3').setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
-
-# Import after logging is configured
-from src.web import create_app
-from src.config import settings
 
 
 def main():
-    """Main entry point for the application."""
     app = create_app()
-    
-    # Suppress Flask/Werkzeug request logging
-    logging.getLogger('werkzeug').setLevel(logging.ERROR)
-    
-    logger.info(f"Starting LocalPDFVault on http://{settings.web_host}:{settings.web_port}")
-    logger.info(f"Vault directory: {settings.scan_directory}")
-    logger.info(f"Ollama URL: {settings.ollama_url}")
-    logger.info(f"Model: {settings.ollama_model}")
-    
+    logger.info(f"LocalPDFVault on http://{settings.web_host}:{settings.web_port}")
+    logger.info(f"Vault: {settings.scan_directory}, model: {settings.ollama_model} at {settings.ollama_url}")
+
     if settings.debug:
-        # Flask dev server only when explicitly debugging
-        app.run(host=settings.web_host, port=settings.web_port, debug=True)
+        # No reloader: it would start a second indexer.
+        app.run(host=settings.web_host, port=settings.web_port, debug=True, use_reloader=False)
     else:
         from waitress import serve
         serve(app, host=settings.web_host, port=settings.web_port, threads=8)

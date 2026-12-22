@@ -176,3 +176,5 @@ scan_results_temp/
 *.sqlite
 *.sqlite3
 pdfscanner.db
+# Database directory
+/data/

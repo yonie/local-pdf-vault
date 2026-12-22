@@ -5,7 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>LocalPDFVault</title>
     <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='icon.svg') }}">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
@@ -194,16 +193,22 @@
                         </div>
                         <div class="stat-card">
                             <div class="stat-card-value" id="statErrors">-</div>
-                            <div class="stat-card-label">With Errors</div>
+                            <div class="stat-card-label">Could Not Be Read</div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="stat-card-value" id="statOutdated">-</div>
+                            <div class="stat-card-label">To Re-read</div>
                         </div>
                     </div>
+                    <details class="failure-list" id="failureList" style="display: none;"></details>
                 </div>
 
                 <!-- Index Update -->
                 <div class="admin-section">
                     <h3>Document Vault</h3>
                     <p class="section-description">
-                        Update the index to pick up new documents or changes in your vault.
+                        Pick up new and changed documents, retry failed ones, and re-read documents
+                        that were indexed by an older version.
                     </p>
                     <button class="btn btn-primary btn-block" onclick="startIndexing()" id="indexBtn">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">

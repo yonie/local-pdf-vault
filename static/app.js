@@ -235,9 +235,9 @@ function renderRecentSearches() {
 
     container.style.display = 'block';
     list.innerHTML = searches.map(search => `
-        <span class="recent-search-item" onclick="useRecentSearch('${escapeHtml(search).replace(/'/g, "\\'")}')">
+        <span class="recent-search-item" data-query="${escapeHtml(search)}" onclick="useRecentSearch(this.dataset.query)">
             ${escapeHtml(search)}
-            <span class="recent-search-remove" onclick="event.stopPropagation(); removeRecentSearch('${escapeHtml(search).replace(/'/g, "\\'")}')">✕</span>
+            <span class="recent-search-remove" onclick="event.stopPropagation(); removeRecentSearch(this.parentElement.dataset.query)">✕</span>
         </span>
     `).join('');
 }
@@ -371,6 +371,7 @@ async function loadDocumentTypes() {
         const response = await fetch('/api/document-types');
         const data = await response.json();
         const select = document.getElementById('filterType');
+        select.length = 1;  // keep "All types"
 
         data.types.forEach(type => {
             const option = document.createElement('option');
@@ -507,11 +508,6 @@ function displayResults(results) {
     }
 
     container.innerHTML = results.map((result, index) => {
-        const relevanceScore = result.relevance_score || 0;
-        const showScore = currentSearchQuery && currentSearchQuery.trim() && relevanceScore > 0;
-        let matchPercent = showScore ? getMatchPercent(relevanceScore) : { show: false };
-        // A wall of identical low-percentage chips is noise, not signal
-        if (matchPercent.level === 'low') matchPercent = { show: false };
         const meta = [result.sender, result.date].filter(Boolean).join(' · ') || result.document_type || '';
 
         return `
@@ -524,11 +520,6 @@ function displayResults(results) {
                     <div class="row-title">${escapeHtml(cleanTitle(result))}</div>
                     <div class="row-meta">${escapeHtml(meta)}</div>
                 </div>
-                ${matchPercent.show ? `
-                    <span class="match-score ${matchPercent.level}" title="${matchPercent.label}">
-                        ${matchPercent.percent}%
-                    </span>
-                ` : ''}
             </div>
         `;
     }).join('');
@@ -593,10 +584,24 @@ async function loadStats() {
 
         document.getElementById('statTotal').textContent = stats.total;
         document.getElementById('statErrors').textContent = stats.errors;
+        document.getElementById('statOutdated').textContent = stats.outdated;
+        await loadFailures(stats.errors);
 
     } catch (error) {
         console.error('Error loading stats:', error);
     }
+}
+
+async function loadFailures(count) {
+    const list = document.getElementById('failureList');
+    list.style.display = count ? 'block' : 'none';
+    if (!count) return;
+
+    const response = await fetch('/api/admin/failures');
+    const { failures } = await response.json();
+    list.innerHTML = '<summary>Documents that could not be read</summary>' + failures.map(f => `
+        <div class="failure"><strong>${escapeHtml(f.filename)}</strong><br>${escapeHtml(f.error)}</div>
+    `).join('');
 }
 
 async function loadSystemConfig() {
@@ -622,9 +627,9 @@ async function loadWatchStatus() {
         const toggleBtn = document.getElementById('watchToggleBtn');
 
         if (status.enabled) {
-            statusText.textContent = status.running ? 'Watch mode active' : 'Watch mode enabled (not running)';
-            toggleBtn.textContent = 'Stop';
-            toggleBtn.onclick = stopWatchMode;
+            statusText.textContent = status.running ? 'Watch mode active' : 'Watch mode stopped';
+            toggleBtn.textContent = status.running ? 'Stop' : 'Start';
+            toggleBtn.onclick = status.running ? stopWatchMode : toggleWatchMode;
         } else {
             statusText.textContent = 'Watch mode disabled in config';
             toggleBtn.style.display = 'none';
@@ -701,13 +706,14 @@ async function checkIndexingStatus() {
             }
 
             const progressBarContainer = document.querySelector('.progress-bar-container');
+            const done = status.skipped + status.processed + status.errors;
             if (status.total > 0) {
                 progressBarContainer.classList.remove('indeterminate');
                 document.getElementById('progressStatus').textContent = 'Updating Index...';
                 document.getElementById('progressCount').textContent =
-                    `${status.processed}/${status.total} (${status.skipped} skipped, ${status.errors} errors)`;
+                    `${done}/${status.total}` + (status.errors ? ` (${status.errors} failed)` : '');
                 document.getElementById('progressBar').style.width =
-                    (status.processed / status.total * 100) + '%';
+                    (done / status.total * 100) + '%';
             } else {
                 progressBarContainer.classList.add('indeterminate');
                 document.getElementById('progressStatus').textContent = 'Scanning Vault...';
@@ -715,7 +721,8 @@ async function checkIndexingStatus() {
                 document.getElementById('progressBar').style.width = '100%';
             }
 
-            document.getElementById('progressFile').textContent = status.current_file || '-';
+            document.getElementById('progressFile').textContent =
+                status.message || status.current_file || '-';
 
         } else {
             if (document.getElementById('indexProgress').style.display === 'block') {
@@ -725,6 +732,7 @@ async function checkIndexingStatus() {
                 document.getElementById('stopBtn').innerHTML = 'Stop';
 
                 loadStats();
+                loadDocumentTypes();
                 resetAndLoad(currentSearchQuery);
             }
             setIndexingUI(false);
@@ -812,7 +820,7 @@ async function stopIndexing() {
 }
 
 async function clearAndRescan() {
-    if (!confirm(`Re-analyze all PDFs in your vault?\n\nThis will scan all documents again with fresh AI analysis.\n\nYour PDF files will NOT be modified - only the search index will be updated.\n\nThis may take a while. Continue?`)) return;
+    if (!confirm(`Re-analyze all PDFs in your vault?\n\nThis will scan all documents again with fresh AI analysis.\n\nYour PDF files will NOT be modified - only the search index will be updated.\n\nEvery page is read again, so this can take days. Continue?`)) return;
 
     setIndexingUI(true);
 
@@ -859,6 +867,9 @@ function renderInfoDrawer(result) {
     const tags = result.tags || [];
     const filename = result.filename.split(/[/\\]/).pop();
     const cat = typeCategory(result.document_type);
+    const pages = result.page_count > result.pages_read
+        ? `${result.page_count} (${result.pages_read} read)`
+        : result.page_count && String(result.page_count);
 
     const field = (label, value, cls = '') => value ? `
         <div class="drawer-section">
@@ -873,6 +884,7 @@ function renderInfoDrawer(result) {
                 <span class="type-badge" data-cat="${cat}">${escapeHtml(result.document_type)}</span>
             </div>
         ` : ''}
+        ${field('Last read failed', result.error)}
         ${field('Subject', result.subject)}
         ${field('Summary', result.summary)}
         ${field('Date', result.date)}
@@ -886,10 +898,11 @@ function renderInfoDrawer(result) {
                 </div>
             </div>
         ` : ''}
+        ${field('Pages', pages)}
         ${field('Filename', filename, 'mono')}
         ${field('Path', result.file_path || result.filename, 'mono')}
         <div class="drawer-actions">
-            <button class="btn btn-secondary btn-sm" onclick="copyPath('${escapeHtml(result.file_path || result.filename).replace(/'/g, "\\'").replace(/\\/g, '\\\\')}')">
+            <button class="btn btn-secondary btn-sm" data-path="${escapeHtml(result.file_path || result.filename)}" onclick="copyPath(this.dataset.path)">
                 Copy path
             </button>
         </div>
@@ -949,31 +962,10 @@ function copyPath(path) {
     });
 }
 
-function getMatchPercent(score) {
-    if (score <= 0) {
-        return { show: false, percent: 0, level: '', label: '' };
-    } else if (score >= 1000) {
-        return { show: true, percent: 100, level: 'high', label: 'Perfect match - exact phrase found' };
-    } else if (score >= 500) {
-        const pct = Math.min(95, 80 + Math.floor((score - 500) / 50));
-        return { show: true, percent: pct, level: 'high', label: 'All search terms found' };
-    } else if (score >= 100) {
-        const pct = Math.min(75, 50 + Math.floor((score - 100) / 16));
-        return { show: true, percent: pct, level: 'medium', label: 'Multiple terms found' };
-    } else if (score >= 50) {
-        const pct = Math.min(45, 30 + Math.floor((score - 50) / 5));
-        return { show: true, percent: pct, level: 'medium', label: 'Partial match' };
-    } else {
-        const pct = Math.min(25, 10 + Math.floor(score / 4));
-        return { show: true, percent: pct, level: 'low', label: 'Similar' };
-    }
-}
-
 function escapeHtml(text) {
     if (!text) return '';
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+    return String(text).replace(/[&<>"']/g, ch => entities[ch]);
 }
 
 // PDF.js Viewer Class
@@ -1112,7 +1104,10 @@ class PDFViewer {
                 await this.loadPDFJS();
             }
 
-            const loadingTask = pdfjsLib.getDocument(`/api/pdf/${this.hash}`);
+            const loadingTask = pdfjsLib.getDocument({
+                url: `/api/pdf/${this.hash}`,
+                isEvalSupported: false  // CVE-2024-4367: a PDF could run scripts
+            });
             this.pdfDoc = await loadingTask.promise;
 
             this.updatePageInfo();

@@ -1,221 +1,160 @@
-"""
-Tests for Database Manager
-"""
+import sqlite3
 
 import pytest
-import tempfile
-import os
-from src.database import DatabaseManager
+
+from src.database import INDEX_VERSION, MAX_FAILURES, SCHEMA_VERSION, DatabaseManager
 
 
-@pytest.fixture
-def db():
-    """Create a temporary database for testing."""
-    with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as f:
-        db_path = f.name
-    
-    db = DatabaseManager(db_path)
-    yield db
-    
-    # Cleanup
-    db.close()
-    os.unlink(db_path)
+def names(result):
+    return [r["filename"] for r in result["results"]]
 
 
-class TestDatabaseManager:
-    """Test cases for DatabaseManager class."""
-    
-    def test_store_and_retrieve_metadata(self, db):
-        """Test storing and retrieving metadata."""
-        metadata = {
-            'file_hash': 'a' * 64,
-            'filename': 'test.pdf',
-            'subject': 'Test Document',
-            'summary': 'A test document for testing',
-            'date': '2024-01-15',
-            'sender': 'Test Sender',
-            'recipient': 'Test Recipient',
-            'document_type': 'invoice',
-            'tags': ['test', 'invoice'],
-            'file_path': '/path/to/test.pdf',
-            'file_size': 12345,
-            'mtime': 1234567890.0
-        }
-        
-        # Store
-        assert db.store_metadata(metadata) is True
-        
-        # Retrieve
-        result = db.get_metadata(metadata['file_hash'])
-        assert result is not None
-        assert result['filename'] == 'test.pdf'
-        assert result['subject'] == 'Test Document'
-        assert result['document_type'] == 'invoice'
-        assert result['tags'] == ['test', 'invoice']
-        assert result['file_path'] == '/path/to/test.pdf'
-    
-    def test_search_metadata(self, db):
-        """Test searching metadata."""
-        # Store some test documents
-        docs = [
-            {
-                'file_hash': 'a' * 64,
-                'filename': 'invoice_001.pdf',
-                'subject': 'Invoice for services',
-                'date': '2024-01-15',
-                'sender': 'Company A',
-                'document_type': 'invoice',
-                'tags': ['invoice', 'payment'],
-                'file_path': '/path/invoice_001.pdf'
-            },
-            {
-                'file_hash': 'b' * 64,
-                'filename': 'contract_001.pdf',
-                'subject': 'Employment contract',
-                'date': '2024-02-15',
-                'sender': 'Company B',
-                'document_type': 'contract',
-                'tags': ['contract', 'employment'],
-                'file_path': '/path/contract_001.pdf'
-            }
-        ]
-        
-        for doc in docs:
-            db.store_metadata(doc)
-        
-        # Search for 'invoice'
-        results = db.search_metadata('invoice', limit=10)
-        assert results['total'] >= 1
-        assert len(results['results']) >= 1
-    
-    def test_get_file_cache(self, db):
-        """Test file cache retrieval."""
-        metadata = {
-            'file_hash': 'c' * 64,
-            'filename': 'cached.pdf',
-            'file_path': '/path/cached.pdf',
-            'file_size': 5000,
-            'mtime': 1234567890.0
-        }
-        
-        db.store_metadata(metadata)
-        
-        cache = db.get_file_cache()
-        assert '/path/cached.pdf' in cache
-        assert cache['/path/cached.pdf']['hash'] == 'c' * 64
-    
-    def test_delete_metadata(self, db):
-        """Test deleting metadata."""
-        metadata = {
-            'file_hash': 'd' * 64,
-            'filename': 'to_delete.pdf',
-            'file_path': '/path/to_delete.pdf'
-        }
-        
-        db.store_metadata(metadata)
-        assert db.get_metadata('d' * 64) is not None
-        
-        db.delete_metadata('d' * 64)
-        assert db.get_metadata('d' * 64) is None
-    
-    def test_indexing_status(self, db):
-        """Test indexing status operations."""
-        # Get initial status
-        status = db.get_indexing_status()
-        assert status['is_running'] is False
-        
-        # Update status
-        db.update_indexing_status({
-            'is_running': True,
-            'current_file': 'test.pdf',
-            'processed': 5,
-            'total': 10
-        })
-        
-        status = db.get_indexing_status()
-        assert status['is_running'] is True
-        assert status['current_file'] == 'test.pdf'
-        assert status['processed'] == 5
-        
-        # Reset
-        db.reset_indexing_status()
-        status = db.get_indexing_status()
-        assert status['is_running'] is False
-        assert status['processed'] == 0
-    
-    def test_get_stats(self, db):
-        """Test statistics retrieval."""
-        # Store some documents
-        docs = [
-            {
-                'file_hash': 'e' * 64,
-                'filename': 'doc1.pdf',
-                'document_type': 'invoice'
-            },
-            {
-                'file_hash': 'f' * 64,
-                'filename': 'doc2.pdf',
-                'document_type': 'contract'
-            },
-            {
-                'file_hash': 'g' * 64,
-                'filename': 'doc3.pdf',
-                'document_type': 'invoice',
-                'error': 'Some error'
-            }
-        ]
-        
-        for doc in docs:
-            db.store_metadata(doc)
-        
-        stats = db.get_stats()
-        assert stats['total'] == 3
-        assert 'invoice' in stats['by_type']
-        assert stats['errors'] == 1
-    
-    def test_pagination(self, db):
-        """Test pagination in search results."""
-        # Store many documents
-        for i in range(110):
-            db.store_metadata({
-                'file_hash': f"{i:064d}",
-                'filename': f'doc{i}.pdf',
-                'subject': f'Document {i}'
-            })
-        
-        # Test pagination
-        page1 = db.get_all_metadata(limit=50, offset=0)
-        assert len(page1['results']) == 50
-        assert page1['total'] >= 110
-        assert page1['has_more'] is True
-        
-        page3 = db.get_all_metadata(limit=50, offset=100)
-        assert len(page3['results']) >= 10
-        assert page3['has_more'] is False
-
-    def test_update_file_path_dedup(self, db):
-        """Test updating file path for an existing hash (dedup scenario)."""
-        metadata = {
-            'file_hash': 'h' * 64,
-            'filename': 'moved.pdf',
-            'file_path': '/original/path/moved.pdf',
-            'file_size': 5000,
-            'mtime': 1234567890.0
-        }
-        db.store_metadata(metadata)
-
-        # Simulate same file found at new path
-        db.update_file_path('h' * 64, '/new/path/moved.pdf', 5000, 1234567890.5)
-
-        result = db.get_metadata('h' * 64)
-        assert result['file_path'] == '/new/path/moved.pdf'
-        assert result['mtime'] == 1234567890.5
-
-    def test_update_file_path_nonexistent(self, db):
-        """Test updating path for nonexistent hash should not error."""
-        result = db.update_file_path('z' * 64, '/nonexistent.pdf')
-        assert result is True  # No error, just no rows affected
+def check_index(db):
+    db._get_connection().execute(
+        "INSERT INTO pdf_search(pdf_search, rank) VALUES('integrity-check', 1)")
 
 
-if __name__ == '__main__':
-    pytest.main([__file__, '-v'])
+def test_store_and_read_back(db, document):
+    db.store_metadata(document(tags=["één", "b"], full_text="body", page_count=3, pages_read=3))
+    stored = db.get_metadata("a" * 64)
+    assert stored["tags"] == ["één", "b"]
+    assert stored["full_text"] == "body"
+    assert stored["page_count"] == 3
+    assert db.get_metadata("b" * 64) is None
+
+
+def test_update_and_delete_keep_search_index_in_sync(db, document):
+    db.store_metadata(document(full_text="oldword"))
+    db.store_metadata(document(full_text="newword"))
+    assert db.search_metadata("oldword")["total"] == 0
+    assert db.search_metadata("newword")["total"] == 1
+    check_index(db)
+    db.delete_metadata("a" * 64)
+    assert db.search_metadata("newword")["total"] == 0
+    check_index(db)
+
+
+def test_best_match_comes_first(db, document):
+    db.store_metadata(document("a", subject="Hypotheek", full_text="hypotheek"))
+    db.store_metadata(document("b", subject="Iets anders", full_text="woord " * 500 + "hypotheek"))
+    found = db.search_metadata("hypotheek")
+    assert names(found) == ["a.pdf", "b.pdf"]
+    assert found["results"][0]["relevance_score"] > found["results"][1]["relevance_score"]
+    assert names(db.search_metadata("hypotheek", sort_order="asc")) == ["b.pdf", "a.pdf"]
+
+
+def test_snippet_shows_the_match(db, document):
+    db.store_metadata(document(full_text="woord " * 200 + "zonnepaneel geleverd"))
+    assert "zonnepaneel" in db.search_metadata("zonnepaneel")["results"][0]["snippet"]
+
+
+@pytest.mark.parametrize("query", ['"auto', "auto's", "auto-onderhoud", "(auto)", "auto*", "AUTO"])
+def test_punctuation_in_queries(db, document, query):
+    db.store_metadata(document(full_text="auto's en auto-onderhoud"))
+    assert db.search_metadata(query)["total"] == 1
+
+
+def test_query_with_only_punctuation_finds_nothing(db, document):
+    db.store_metadata(document())
+    assert db.search_metadata("!!!")["total"] == 0
+    assert db.search_metadata("  ")["total"] == 1
+
+
+def test_filters_and_pagination(db, document):
+    for i, letter in enumerate("abcde"):
+        db.store_metadata(document(letter, date=f"2026-01-0{i + 1}", sender=f"Sender {letter}",
+                                   document_type="invoice" if i < 3 else "letter"))
+    page = db.search_metadata(document_type="invoice", sort_by="date", limit=2)
+    assert (names(page), page["total"], page["has_more"]) == (["c.pdf", "b.pdf"], 3, True)
+    page = db.search_metadata(document_type="invoice", sort_by="date", limit=2, offset=2)
+    assert (names(page), page["has_more"]) == (["a.pdf"], False)
+    assert db.search_metadata(sender="sender b")["total"] == 1
+    assert db.search_metadata(date_from="2026-01-02", date_to="2026-01-04")["total"] == 3
+
+
+@pytest.mark.parametrize("bad", [{"sort_order": "desc; DROP"}, {"sort_by": "(SELECT 1)"}])
+def test_sorting_is_validated(db, bad):
+    with pytest.raises(ValueError):
+        db.search_metadata(**bad)
+
+
+def test_failure_keeps_earlier_metadata(db, document):
+    db.store_metadata(document(subject="Good", full_text="body"))
+    db.record_failure("a" * 64, "a.pdf", "/vault/a.pdf", 1, 1.0, "broken")
+    stored = db.get_metadata("a" * 64)
+    assert (stored["subject"], stored["full_text"], stored["error"]) == ("Good", "body", "broken")
+    assert db.get_stats()["errors"] == 1
+    db.store_metadata(document(subject="Better"))
+    assert db.get_metadata("a" * 64)["error"] is None
+
+
+def test_work_order_and_failure_limit(db, document):
+    for letter in "abc":
+        db.upsert_file(f"/vault/{letter}.pdf", letter * 64, 1, 1.0)
+    db.store_metadata(document("a", index_version=INDEX_VERSION - 1))
+    db.record_failure("b" * 64, "b.pdf", "/vault/b.pdf", 1, 1.0, "broken")
+
+    def work(outdated):
+        return [w["file_hash"][0] for w in db.get_work(outdated)[0]]
+
+    assert work(True) == ["c", "b", "a"]
+    assert work(False) == ["c", "b"]
+    for _ in range(MAX_FAILURES):
+        db.record_failure("b" * 64, "b.pdf", "/vault/b.pdf", 1, 1.0, "broken")
+    assert work(True) == ["c", "a"]
+    db.reset_failures()
+    assert work(True) == ["c", "b", "a"]
+
+
+def test_document_survives_while_a_copy_exists(db, document):
+    db.store_metadata(document())
+    db.upsert_file("/vault/a.pdf", "a" * 64, 1, 1.0)
+    db.upsert_file("/vault/sub/copy.pdf", "a" * 64, 1, 2.0)
+    db.remove_files(["/vault/a.pdf"])
+    assert db.reconcile_documents() == 0
+    stored = db.get_metadata("a" * 64)
+    assert (stored["file_path"], stored["filename"]) == ("/vault/sub/copy.pdf", "copy.pdf")
+    db.remove_files(["/vault/sub/copy.pdf"])
+    assert db.reconcile_documents() == 1
+
+
+def test_migrates_an_old_wal_database(tmp_path):
+    path = str(tmp_path / "old.db")
+    old = sqlite3.connect(path)
+    old.execute("PRAGMA journal_mode=WAL")
+    old.executescript("""
+        CREATE TABLE pdf_metadata (file_hash TEXT PRIMARY KEY, filename TEXT NOT NULL, subject TEXT,
+            summary TEXT, date TEXT, sender TEXT, recipient TEXT, document_type TEXT, tags TEXT,
+            full_text TEXT, error TEXT, last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            file_path TEXT, file_size INTEGER, mtime REAL);
+        CREATE VIRTUAL TABLE pdf_search USING fts5(file_hash, filename, subject, summary, sender,
+            recipient, document_type, tags, content='pdf_metadata', content_rowid='rowid');
+        CREATE TRIGGER pdf_search_delete AFTER DELETE ON pdf_metadata
+            BEGIN DELETE FROM pdf_search WHERE rowid = OLD.rowid; END;
+        CREATE TABLE indexing_status (id INTEGER PRIMARY KEY);
+        INSERT INTO pdf_metadata(file_hash, filename, subject, tags, file_path, file_size, mtime)
+            VALUES ('h1', 'x.pdf', 'Belasting', '["t"]', '/vault/x.pdf', 5, 2.5);
+    """)
+    old.close()
+
+    db = DatabaseManager(path)
+    try:
+        assert db.search_metadata("belasting")["total"] == 1
+        assert db.get_files() == {"/vault/x.pdf": {"hash": "h1", "size": 5, "mtime": 2.5}}
+        assert [w["rank"] for w in db.get_work(True)[0]] == [2]
+        conn = db._get_connection()
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "truncate"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        check_index(db)
+        db.remove_files(["/vault/x.pdf"])  # the old search table had no full_text column
+        assert db.reconcile_documents() == 1
+        check_index(db)
+    finally:
+        db.close()
+
+
+def test_state(db):
+    assert db.get_state("x", "default") == "default"
+    db.set_state("x", "1")
+    db.set_state("x", "2")
+    assert db.get_state("x") == "2"

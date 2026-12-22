@@ -1034,7 +1034,7 @@ kbd {
 
 .stats-grid {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(3, 1fr);
     gap: var(--space-md);
     margin-bottom: var(--space-md);
 }
@@ -1292,4 +1292,19 @@ kbd {
     .status-pill .status-text {
         display: none;
     }
+}
+
+/* Documents that could not be read */
+.failure-list {
+    margin-top: 12px;
+    font-size: 13px;
+}
+
+.failure-list summary {
+    cursor: pointer;
+}
+
+.failure {
+    margin-top: 8px;
+    overflow-wrap: anywhere;
 }

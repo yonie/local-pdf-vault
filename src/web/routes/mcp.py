@@ -1,286 +1,205 @@
 """
-MCP (Model Context Protocol) endpoint for AI assistant integration.
+Tools for AI assistants: search the vault and read documents.
 
-Provides read-only access to the document search system.
+mcp_server.py exposes these over the MCP stdio transport.
 """
 
 import logging
-from flask import Blueprint, request, jsonify
+from typing import Any
 
-from .. import get_db
-from ...config import settings
+from flask import Blueprint, jsonify, request
+
+from .. import get_db, get_indexer
 
 logger = logging.getLogger(__name__)
+mcp_bp = Blueprint("mcp", __name__, url_prefix="/mcp")
 
-mcp_bp = Blueprint('mcp', __name__, url_prefix='/mcp')
+TEXT_CHUNK = 20_000
+NO_ARGUMENTS = {"type": "object", "properties": {}}
 
-
-# MCP Tool Definitions
-MCP_TOOLS = [
+TOOLS = [
     {
         "name": "search_documents",
-        "description": "Search for PDF documents by content, metadata, or text. Returns matching documents with metadata.",
+        "description": (
+            "Search the personal PDF archive. Matches documents containing all words (or words "
+            "starting with them) in the text, title, summary, sender, recipient or tags; best "
+            "match first. Returns each document's summary and the matching passage."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Search query. Searches in document text, subject, summary, sender, recipient, and tags."
+                    "description": "Words to find. Documents are mostly Dutch, some English. "
+                                   "May be empty when a filter is given.",
                 },
                 "document_type": {
                     "type": "string",
-                    "description": "Filter by document type (e.g., 'invoice', 'contract', 'letter')"
+                    "description": "Exact document type, see list_document_types",
                 },
-                "sender": {
-                    "type": "string",
-                    "description": "Filter by sender name"
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum number of results (default: 10)",
-                    "default": 10
-                }
+                "sender": {"type": "string", "description": "Part of the sender's name"},
+                "date_from": {"type": "string", "description": "Earliest date, YYYY-MM-DD"},
+                "date_to": {"type": "string", "description": "Latest date, YYYY-MM-DD"},
+                "sort_by": {"type": "string", "enum": ["relevance", "date"],
+                            "description": "'date' puts the newest first", "default": "relevance"},
+                "limit": {"type": "integer", "description": "Results to return, at most 50",
+                          "default": 10},
+                "offset": {"type": "integer", "description": "Results to skip", "default": 0},
             },
-            "required": ["query"]
-        }
+            "required": ["query"],
+        },
     },
     {
         "name": "get_document",
-        "description": "Retrieve detailed information about a specific document by its hash, including full extracted text.",
+        "description": "Get one document: its details, summary and full text by page.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "file_hash": {
-                    "type": "string",
-                    "description": "The SHA-256 hash of the document"
-                },
-                "offset": {
-                    "type": "integer",
-                    "description": "Character offset into the extracted text (default: 0)"
-                }
+                "file_hash": {"type": "string", "description": "Hash from search_documents"},
+                "offset": {"type": "integer", "default": 0,
+                           "description": "Character offset into the text, to read on"},
             },
-            "required": ["file_hash"]
-        }
+            "required": ["file_hash"],
+        },
     },
     {
         "name": "list_document_types",
-        "description": "List all document types in the database with counts.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {}
-        }
+        "description": "List the document types in the archive with counts.",
+        "inputSchema": NO_ARGUMENTS,
     },
     {
         "name": "get_stats",
-        "description": "Get statistics about the document database.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {}
-        }
-    }
+        "description": "Get the number of documents, failures and most common types.",
+        "inputSchema": NO_ARGUMENTS,
+    },
+    {
+        "name": "get_indexing_status",
+        "description": "Get the progress of the indexer.",
+        "inputSchema": NO_ARGUMENTS,
+    },
 ]
 
 
-@mcp_bp.route('/tools/list', methods=['GET', 'POST'])
-def list_tools():
-    """List available MCP tools."""
-    return jsonify({
-        "tools": MCP_TOOLS
-    })
+class ToolError(Exception):
+    """Shown to the assistant as a failed tool call."""
 
 
-@mcp_bp.route('/tools/call', methods=['POST'])
-def call_tool():
-    """Execute an MCP tool call."""
-    data = request.get_json()
-    
-    if not data:
-        return jsonify({"error": "No JSON body provided"}), 400
-    
-    tool_name = data.get('name')
-    arguments = data.get('arguments', {})
-    
-    if not tool_name:
-        return jsonify({"error": "Missing 'name' field"}), 400
-    
-    db = get_db()
-    
+def _integer(arguments: dict[str, Any], name: str, default: int) -> int:
     try:
-        if tool_name == 'search_documents':
-            return handle_search_documents(db, arguments)
-        elif tool_name == 'get_document':
-            return handle_get_document(db, arguments)
-        elif tool_name == 'list_document_types':
-            return handle_list_document_types(db)
-        elif tool_name == 'get_stats':
-            return handle_get_stats(db)
-        else:
-            return jsonify({"error": f"Unknown tool: {tool_name}"}), 404
-    except Exception as e:
-        logger.error(f"Error executing MCP tool {tool_name}: {e}")
-        return jsonify({"error": str(e)}), 500
+        return max(0, int(arguments.get(name) or default))
+    except (TypeError, ValueError):
+        raise ToolError(f"'{name}' must be a whole number") from None
 
 
-def handle_search_documents(db, arguments):
-    """Handle search_documents tool."""
-    query = arguments.get('query', '')
-    document_type = arguments.get('document_type')
-    sender = arguments.get('sender')
-    limit = min(arguments.get('limit', 10), 50)  # Cap at 50
-    
-    if not query:
-        return jsonify({
-            "content": [{
-                "type": "text",
-                "text": "Error: 'query' parameter is required"
-            }],
-            "isError": True
-        })
-    
-    result = db.search_metadata(
-        query=query,
-        limit=limit,
-        document_type=document_type,
-        sender=sender
-    )
-    
-    # Format results for MCP
-    documents = []
-    for doc in result.get('results', [])[:limit]:
-        documents.append({
-            "file_hash": doc.get('file_hash'),
-            "filename": doc.get('filename'),
-            "subject": doc.get('subject'),
-            "summary": doc.get('summary'),
-            "date": doc.get('date'),
-            "sender": doc.get('sender'),
-            "recipient": doc.get('recipient'),
-            "document_type": doc.get('document_type'),
-            "tags": doc.get('tags', [])
-        })
-    
-    response_text = f"Found {result.get('total', 0)} documents matching '{query}'"
-    if documents:
-        response_text += f". Showing {len(documents)} results:\n\n"
-        for i, doc in enumerate(documents, 1):
-            response_text += f"{i}. **{doc['filename']}**\n"
-            if doc.get('subject'):
-                response_text += f"   Subject: {doc['subject']}\n"
-            if doc.get('date'):
-                response_text += f"   Date: {doc['date']}\n"
-            if doc.get('sender'):
-                response_text += f"   From: {doc['sender']}\n"
-            if doc.get('document_type'):
-                response_text += f"   Type: {doc['document_type']}\n"
-            response_text += f"   Hash: {doc['file_hash']}\n\n"
-    
-    return jsonify({
-        "content": [{
-            "type": "text",
-            "text": response_text
-        }],
-        "isError": False
-    })
+def _details(doc: dict[str, Any], indent: str = "") -> list[str]:
+    fields = (("Subject", "subject"), ("Date", "date"), ("From", "sender"), ("To", "recipient"),
+              ("Type", "document_type"))
+    lines = [f"{indent}{label}: {doc[key]}" for label, key in fields if doc.get(key)]
+    if doc.get("tags"):
+        lines.append(f"{indent}Tags: {', '.join(doc['tags'])}")
+    if doc.get("error"):
+        lines.append(f"{indent}Last read failed: {doc['error']}")
+    return lines
 
 
-def handle_get_document(db, arguments):
-    """Handle get_document tool."""
-    file_hash = arguments.get('file_hash')
-    
+def search_documents(arguments: dict[str, Any]) -> str:
+    query = str(arguments.get("query") or "").strip()
+    filters = {k: arguments.get(k) or None
+               for k in ("document_type", "sender", "date_from", "date_to")}
+    if not query and not any(filters.values()):
+        raise ToolError("Give a query or at least one filter")
+    sort_by = arguments.get("sort_by") or "relevance"
+    if sort_by not in ("relevance", "date"):
+        raise ToolError("'sort_by' must be relevance or date")
+
+    limit = min(_integer(arguments, "limit", 10) or 10, 50)
+    offset = _integer(arguments, "offset", 0)
+    found = get_db().search_metadata(query, limit, offset, sort_by=sort_by, **filters)
+
+    lines = [f"Found {found['total']} documents."]
+    for number, doc in enumerate(found["results"], offset + 1):
+        lines += ["", f"{number}. {doc['filename']}", *_details(doc, "   ")]
+        if doc["summary"]:
+            lines.append(f"   Summary: {doc['summary']}")
+        if doc.get("snippet"):
+            lines.append(f"   Match: {doc['snippet']}")
+        lines.append(f"   Hash: {doc['file_hash']}")
+    if found["has_more"]:
+        lines += ["", f"More results: pass offset={offset + limit}."]
+    return "\n".join(lines)
+
+
+def get_document(arguments: dict[str, Any]) -> str:
+    file_hash = str(arguments.get("file_hash") or "").strip().lower()
     if not file_hash:
-        return jsonify({
-            "content": [{
-                "type": "text",
-                "text": "Error: 'file_hash' parameter is required"
-            }],
-            "isError": True
-        })
-    
-    doc = db.get_metadata(file_hash)
-    
+        raise ToolError("'file_hash' is required")
+    doc = get_db().get_metadata(file_hash)
     if not doc:
-        return jsonify({
-            "content": [{
-                "type": "text",
-                "text": f"Document not found with hash: {file_hash}"
-            }],
-            "isError": True
-        })
-    
-    response_text = f"**{doc['filename']}**\n\n"
-    if doc.get('subject'):
-        response_text += f"Subject: {doc['subject']}\n"
-    if doc.get('date'):
-        response_text += f"Date: {doc['date']}\n"
-    if doc.get('sender'):
-        response_text += f"From: {doc['sender']}\n"
-    if doc.get('recipient'):
-        response_text += f"To: {doc['recipient']}\n"
-    if doc.get('document_type'):
-        response_text += f"Type: {doc['document_type']}\n"
-    if doc.get('tags'):
-        response_text += f"Tags: {', '.join(doc['tags'])}\n"
-    
-    response_text += f"\nHash: {doc['file_hash']}\n"
-    response_text += f"Path: {doc.get('file_path', 'N/A')}\n"
-    
-    if doc.get('summary'):
-        response_text += f"\n**Summary:**\n{doc['summary']}\n"
-    
-    if doc.get('full_text'):
-        full_text = doc['full_text']
-        offset = max(0, int(arguments.get('offset', 0) or 0))
-        end = offset + 5000
-        text = full_text[offset:end]
-        if len(full_text) > end:
-            text += f"\n\n... (text truncated at {end} of {len(full_text)} chars; pass offset={end} to read more)"
-        response_text += f"\n**Extracted Text:**\n{text}\n"
-    
-    return jsonify({
-        "content": [{
-            "type": "text",
-            "text": response_text
-        }],
-        "isError": False
-    })
+        raise ToolError(f"No document with hash {file_hash}")
+
+    lines = [doc["filename"], *_details(doc), f"Path: {doc['file_path']}"]
+    if doc["page_count"]:
+        lines.append(f"Pages: {doc['page_count']} ({doc['pages_read']} read)")
+    if doc["summary"]:
+        lines += ["", "Summary:", doc["summary"]]
+
+    text = doc["full_text"]
+    offset = _integer(arguments, "offset", 0)
+    end = offset + TEXT_CHUNK
+    lines += ["", "Text:", text[offset:end] or "(no text)"]
+    if len(text) > end:
+        lines += ["", f"(Characters {offset} to {end} of {len(text)}; "
+                      f"pass offset={end} to read on.)"]
+    return "\n".join(lines)
 
 
-def handle_list_document_types(db):
-    """Handle list_document_types tool."""
-    types = db.get_document_types()
-    
-    response_text = f"Found {len(types)} document types:\n\n"
-    for doc_type in sorted(types):
-        response_text += f"- {doc_type}\n"
-    
-    return jsonify({
-        "content": [{
-            "type": "text",
-            "text": response_text
-        }],
-        "isError": False
-    })
+def list_document_types(arguments: dict[str, Any]) -> str:
+    types = get_db().get_stats()["by_type"]
+    return "\n".join([f"{len(types)} document types:", *(f"- {t}: {n}" for t, n in types.items())])
 
 
-def handle_get_stats(db):
-    """Handle get_stats tool."""
-    stats = db.get_stats()
-    
-    response_text = f"Document Database Statistics:\n\n"
-    response_text += f"Total documents: {stats.get('total', 0)}\n"
-    response_text += f"Documents with errors: {stats.get('errors', 0)}\n"
-    response_text += f"\nTop document types:\n"
-    
-    # Sort by count and show top 10
-    by_type = stats.get('by_type', {})
-    sorted_types = sorted(by_type.items(), key=lambda x: x[1], reverse=True)[:10]
-    for doc_type, count in sorted_types:
-        response_text += f"  {doc_type}: {count}\n"
-    
-    return jsonify({
-        "content": [{
-            "type": "text",
-            "text": response_text
-        }],
-        "isError": False
-    })
+def get_stats(arguments: dict[str, Any]) -> str:
+    stats = get_db().get_stats()
+    top = list(stats["by_type"].items())[:10]
+    return "\n".join([
+        f"Documents: {stats['total']}",
+        f"Could not be read: {stats['errors']}",
+        f"Waiting to be re-read: {stats['outdated']}",
+        "Most common types:", *(f"- {t}: {n}" for t, n in top),
+    ])
+
+
+def get_indexing_status(arguments: dict[str, Any]) -> str:
+    status = get_indexer().status()
+    lines = [f"Running: {'yes' if status['is_running'] else 'no'}"]
+    if status["is_running"]:
+        lines += [f"Current: {status['current_file']}",
+                  f"Done: {status['processed']}, failed: {status['errors']}, "
+                  f"already up to date: {status['skipped']}, total: {status['total']}"]
+    if status["message"]:
+        lines.append(status["message"])
+    return "\n".join(lines)
+
+
+HANDLERS = {f.__name__: f for f in (search_documents, get_document, list_document_types,
+                                    get_stats, get_indexing_status)}
+
+
+@mcp_bp.route("/tools/list", methods=["GET", "POST"])
+def list_tools():
+    return jsonify({"tools": TOOLS})
+
+
+@mcp_bp.route("/tools/call", methods=["POST"])
+def call_tool():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data.get("name"):
+        return jsonify({"error": "Expected a JSON body with 'name' and 'arguments'"}), 400
+    handler = HANDLERS.get(data["name"])
+    if not handler:
+        return jsonify({"error": f"Unknown tool: {data['name']}"}), 404
+    try:
+        text, failed = handler(data.get("arguments") or {}), False
+    except ToolError as e:
+        text, failed = str(e), True
+    return jsonify({"content": [{"type": "text", "text": text}], "isError": failed})

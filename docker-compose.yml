@@ -10,12 +10,19 @@ services:
       - OLLAMA_MODEL=muse-glimmer-1.5-unbound:latest
       - OLLAMA_NUM_CTX=196608
       - SCAN_DIRECTORY=/data/pdfs
+      - DATABASE_PATH=/app/data/pdfscanner.db
       - WATCH_POLL_SECONDS=60
-      - MAX_PAGES_PER_END=3
-      - MAX_PARALLEL_HASHING=16
+      - TZ=Europe/Amsterdam
+      - LOG_LEVEL=INFO
+      - MAX_PAGES=100
     volumes:
-      - ./pdfscanner.db:/app/pdfscanner.db
-      - ${PDF_VAULT_PATH:-/path/to/your/pdfs}:/data/pdfs:ro
+      # The directory, not the .db file: SQLite keeps its journal next to it.
+      - ./data:/app/data
+      - ${PDF_VAULT_PATH:?Set PDF_VAULT_PATH in .env to the folder with your PDFs}:/data/pdfs:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped

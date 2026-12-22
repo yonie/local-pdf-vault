@@ -1,87 +1,93 @@
 """
-Database manager for PDF metadata storage and retrieval.
+SQLite storage for the vault.
 
-Features:
-- SQLite with WAL mode for better concurrency
-- FTS5 full-text search
-- Connection pooling
-- Proper indexing
+Two tables matter:
+
+- ``pdf_metadata``: one row per unique document (keyed on content hash).
+- ``vault_files``: one row per file on disk. Several files can hold the same
+  document, so removing one copy never removes the document itself.
+
+``pdf_search`` is an external-content FTS5 index over ``pdf_metadata``.
 """
 
 import json
 import logging
-import os
 import sqlite3
 import threading
 from contextlib import contextmanager
-from typing import Any, Dict, List, Optional, Set
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Bump when the FTS triggers / index layout changes so existing databases
-# rebuild their search index exactly once on startup.
-SCHEMA_VERSION = 1
+# Database layout. Bump together with a step in _migrate().
+SCHEMA_VERSION = 3
 
-# Columns mirrored into the external-content FTS5 table.
-_FTS_COLUMNS = (
-    "file_hash", "filename", "subject", "summary", "sender",
-    "recipient", "document_type", "tags", "full_text",
-)
+# How documents are read. Rows with a lower index_version were made by an older
+# pipeline and are re-read by a manual "Update Index". Bump when prompts or page
+# handling change enough to justify reading the whole vault again.
+INDEX_VERSION = 1
 
-_FTS_TRIGGERS = {
-    "pdf_search_insert": f"""
-        CREATE TRIGGER pdf_search_insert AFTER INSERT ON pdf_metadata
-        BEGIN
-            INSERT INTO pdf_search(rowid, {", ".join(_FTS_COLUMNS)})
-            VALUES (NEW.rowid, {", ".join(f"NEW.{c}" for c in _FTS_COLUMNS)});
-        END
-    """,
-    "pdf_search_delete": f"""
-        CREATE TRIGGER pdf_search_delete AFTER DELETE ON pdf_metadata
-        BEGIN
-            INSERT INTO pdf_search(pdf_search, rowid, {", ".join(_FTS_COLUMNS)})
-            VALUES ('delete', OLD.rowid, {", ".join(f"OLD.{c}" for c in _FTS_COLUMNS)});
-        END
-    """,
-    "pdf_search_update": f"""
-        CREATE TRIGGER pdf_search_update AFTER UPDATE ON pdf_metadata
-        BEGIN
-            INSERT INTO pdf_search(pdf_search, rowid, {", ".join(_FTS_COLUMNS)})
-            VALUES ('delete', OLD.rowid, {", ".join(f"OLD.{c}" for c in _FTS_COLUMNS)});
-            INSERT INTO pdf_search(rowid, {", ".join(_FTS_COLUMNS)})
-            VALUES (NEW.rowid, {", ".join(f"NEW.{c}" for c in _FTS_COLUMNS)});
-        END
-    """,
+# A document that failed this many times is left alone until its file changes
+# or the user starts an update.
+MAX_FAILURES = 3
+
+# Indexed columns with their bm25 weight.
+_FTS_WEIGHTS = {
+    "file_hash": 0.0, "filename": 5.0, "subject": 10.0, "summary": 5.0, "sender": 6.0,
+    "recipient": 3.0, "document_type": 3.0, "tags": 5.0, "full_text": 1.0,
 }
+_FTS_COLUMNS = tuple(_FTS_WEIGHTS)
+_COLS = ", ".join(_FTS_COLUMNS)
+_NEW = ", ".join(f"NEW.{c}" for c in _FTS_COLUMNS)
+_OLD = ", ".join(f"OLD.{c}" for c in _FTS_COLUMNS)
+
+# Deletes must use the FTS5 'delete' command with the OLD column values; a plain
+# DELETE corrupts an external-content index.
+_FTS_DELETE = f"INSERT INTO pdf_search(pdf_search, rowid, {_COLS}) VALUES ('delete', OLD.rowid, {_OLD});"
+_FTS_INSERT = f"INSERT INTO pdf_search(rowid, {_COLS}) VALUES (NEW.rowid, {_NEW});"
+_FTS_TRIGGERS = {
+    "pdf_search_insert": f"AFTER INSERT ON pdf_metadata BEGIN {_FTS_INSERT} END",
+    "pdf_search_delete": f"AFTER DELETE ON pdf_metadata BEGIN {_FTS_DELETE} END",
+    "pdf_search_update": (
+        f"AFTER UPDATE OF {_COLS} ON pdf_metadata BEGIN {_FTS_DELETE} {_FTS_INSERT} END"
+    ),
+}
+
+_SORT_COLUMNS = {"date", "filename", "last_updated", "document_type"}
+
+_STORED = (
+    "file_hash", "filename", "subject", "summary", "date", "sender", "recipient",
+    "document_type", "tags", "full_text", "error", "file_path", "file_size", "mtime",
+    "page_count", "pages_read", "index_version",
+)
 
 
 class DatabaseManager:
-    """Manages SQLite database operations for PDF metadata storage."""
+    """All reads and writes of the vault database."""
 
     def __init__(self, db_path: str = "pdfscanner.db"):
         self.db_path = db_path
         self._local = threading.local()
-        self._create_table()
-        self._migrate_schema()
-        self._enable_wal_mode()
-        self._create_indexes()
-    
+        self._create_tables()
+        self._migrate()
+
+    # ------------------------------------------------------------ connection
+
     def _get_connection(self) -> sqlite3.Connection:
-        """Get a thread-local database connection."""
-        if not hasattr(self._local, 'connection') or self._local.connection is None:
-            conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        """One connection per thread."""
+        conn = getattr(self._local, "connection", None)
+        if conn is None:
+            conn = sqlite3.connect(self.db_path, timeout=30)
             conn.row_factory = sqlite3.Row
-            # Enable WAL mode for better concurrency
-            conn.execute('PRAGMA journal_mode=WAL')
-            conn.execute('PRAGMA synchronous=NORMAL')
-            conn.execute('PRAGMA cache_size=-64000')  # 64MB cache
-            conn.execute('PRAGMA foreign_keys=ON')
+            # A rollback journal, not WAL: WAL needs shared memory between all
+            # users of the file, which a bind mount from Windows does not give.
+            conn.execute("PRAGMA journal_mode=TRUNCATE")
+            conn.execute("PRAGMA synchronous=FULL")
             self._local.connection = conn
-        return self._local.connection
-    
+        return conn
+
     @contextmanager
     def _transaction(self):
-        """Context manager for database transactions."""
         conn = self._get_connection()
         try:
             yield conn
@@ -89,48 +95,27 @@ class DatabaseManager:
         except Exception:
             conn.rollback()
             raise
-    
-    def _enable_wal_mode(self):
-        """Enable WAL mode for better concurrency."""
-        try:
-            with self._transaction() as conn:
-                conn.execute('PRAGMA journal_mode=WAL')
-        except Exception as e:
-            logger.warning(f"Could not enable WAL mode: {e}")
-    
-    def _migrate_schema(self):
-        """Bring existing databases up to the current schema version."""
-        try:
-            conn = self._get_connection()
-            cursor = conn.execute("PRAGMA table_info(pdf_metadata)")
-            columns = {row[1] for row in cursor.fetchall()}
 
-            if 'full_text' not in columns:
-                logger.info("Adding missing 'full_text' column to pdf_metadata")
-                conn.execute("ALTER TABLE pdf_metadata ADD COLUMN full_text TEXT")
-                conn.commit()
-                logger.info("Migration complete - full_text column added")
+    def close(self):
+        """Close this thread's connection."""
+        conn = getattr(self._local, "connection", None)
+        if conn is not None:
+            conn.close()
+            self._local.connection = None
 
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version < SCHEMA_VERSION:
-                logger.info(f"Migrating search schema {version} -> {SCHEMA_VERSION}")
-                with self._transaction() as txn:
-                    for name, sql in _FTS_TRIGGERS.items():
-                        txn.execute(f"DROP TRIGGER IF EXISTS {name}")
-                        txn.execute(sql)
-                    # The old delete/update triggers wrote bad rows into the
-                    # external-content index; rebuild it from pdf_metadata.
-                    txn.execute("INSERT INTO pdf_search(pdf_search) VALUES('rebuild')")
-                    txn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-                logger.info("FTS5 index rebuilt and triggers updated")
-        except Exception as e:
-            logger.warning(f"Migration error: {e}")
-    
-    def _create_table(self):
-        """Create the pdf_metadata and indexing_status tables if they don't exist."""
+    def ping(self) -> bool:
+        try:
+            self._get_connection().execute("SELECT 1").fetchone()
+            return True
+        except sqlite3.Error as e:
+            logger.error(f"Database ping failed: {e}")
+            return False
+
+    # ---------------------------------------------------------------- schema
+
+    def _create_tables(self):
         with self._transaction() as conn:
-            # Main metadata table
-            conn.execute('''
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS pdf_metadata (
                     file_hash TEXT PRIMARY KEY,
                     filename TEXT NOT NULL,
@@ -148,739 +133,343 @@ class DatabaseManager:
                     file_size INTEGER,
                     mtime REAL
                 )
-            ''')
-            
-            # Create FTS5 virtual table for full-text search (includes full_text)
-            conn.execute('''
-                CREATE VIRTUAL TABLE IF NOT EXISTS pdf_search USING fts5(
-                    file_hash,
-                    filename,
-                    subject,
-                    summary,
-                    sender,
-                    recipient,
-                    document_type,
-                    tags,
-                    full_text,
-                    content='pdf_metadata',
-                    content_rowid='rowid',
-                    tokenize='unicode61'
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS vault_files (
+                    path TEXT PRIMARY KEY,
+                    file_hash TEXT NOT NULL,
+                    size INTEGER,
+                    mtime REAL
                 )
-            ''')
-            
-            # Triggers to keep the external-content FTS5 table in sync.
-            # Deletes must use the FTS5 'delete' command with the OLD column
-            # values - plain DELETE FROM or missing values corrupts the index.
-            for sql in _FTS_TRIGGERS.values():
-                conn.execute(sql.replace("CREATE TRIGGER ", "CREATE TRIGGER IF NOT EXISTS ", 1))
-            
-            # Indexing status table
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS indexing_status (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    is_running BOOLEAN DEFAULT FALSE,
-                    current_file TEXT,
-                    processed INTEGER DEFAULT 0,
-                    total INTEGER DEFAULT 0,
-                    skipped INTEGER DEFAULT 0,
-                    errors INTEGER DEFAULT 0,
-                    last_directory TEXT,
-                    stop_requested BOOLEAN DEFAULT FALSE,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            """)
+            conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
+
+    def _migrate(self):
+        """Bring the database to SCHEMA_VERSION. Any failure stops the app."""
+        conn = self._get_connection()
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version >= SCHEMA_VERSION:
+            return
+
+        logger.info(f"Migrating database {version} -> {SCHEMA_VERSION}")
+        with self._transaction() as txn:
+            txn.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in txn.execute("PRAGMA table_info(pdf_metadata)")}
+            for name, kind in (
+                ("full_text", "TEXT"),
+                ("page_count", "INTEGER"),
+                ("pages_read", "INTEGER"),
+                ("index_version", "INTEGER NOT NULL DEFAULT 0"),
+                ("fail_count", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in columns:
+                    txn.execute(f"ALTER TABLE pdf_metadata ADD COLUMN {name} {kind}")
+
+            txn.execute("""
+                INSERT OR IGNORE INTO vault_files(path, file_hash, size, mtime)
+                SELECT file_path, file_hash, file_size, mtime FROM pdf_metadata
+                WHERE file_path IS NOT NULL AND file_path != ''
+            """)
+
+            # Always recreate the search table: old ones lack columns, and an
+            # FTS5 table cannot be altered. Its content comes from pdf_metadata.
+            for name in _FTS_TRIGGERS:
+                txn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            txn.execute("DROP TABLE IF EXISTS pdf_search")
+            txn.execute(f"""
+                CREATE VIRTUAL TABLE pdf_search USING fts5(
+                    {_COLS}, content='pdf_metadata', content_rowid='rowid', tokenize='unicode61'
                 )
-            ''')
-            
-            # Insert default row if not exists
-            conn.execute('''
-                INSERT OR IGNORE INTO indexing_status (id, is_running, current_file, processed, total, skipped, errors, last_directory, stop_requested)
-                VALUES (1, FALSE, '', 0, 0, 0, 0, '', FALSE)
-            ''')
-    
-    def _create_indexes(self):
-        """Create performance indexes."""
+            """)
+            for name, body in _FTS_TRIGGERS.items():
+                txn.execute(f"CREATE TRIGGER {name} {body}")
+            txn.execute("INSERT INTO pdf_search(pdf_search) VALUES('rebuild')")
+
+            for column in ("document_type", "date", "sender", "last_updated"):
+                txn.execute(
+                    f"CREATE INDEX IF NOT EXISTS idx_{column} ON pdf_metadata({column})"
+                )
+            txn.execute("CREATE INDEX IF NOT EXISTS idx_files_hash ON vault_files(file_hash)")
+            txn.execute("DROP TABLE IF EXISTS indexing_status")
+            txn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        logger.info("Database migrated")
+
+    # ------------------------------------------------------------- documents
+
+    def store_metadata(self, metadata: dict[str, Any]) -> None:
+        """Insert or replace a successfully read document; clears failures."""
+        values = {name: metadata.get(name) for name in _STORED}
+        values["tags"] = json.dumps(metadata.get("tags") or [], ensure_ascii=False)
+        values["index_version"] = metadata.get("index_version", INDEX_VERSION)
+        updates = ", ".join(f"{c} = excluded.{c}" for c in _STORED if c != "file_hash")
         with self._transaction() as conn:
-            # Index for path lookups
-            conn.execute('CREATE INDEX IF NOT EXISTS idx_file_path ON pdf_metadata(file_path)')
-            # Index for document type filtering
-            conn.execute('CREATE INDEX IF NOT EXISTS idx_document_type ON pdf_metadata(document_type)')
-            # Index for date sorting/filtering
-            conn.execute('CREATE INDEX IF NOT EXISTS idx_date ON pdf_metadata(date)')
-            # Index for sender filtering
-            conn.execute('CREATE INDEX IF NOT EXISTS idx_sender ON pdf_metadata(sender)')
-            # Index for last_updated sorting
-            conn.execute('CREATE INDEX IF NOT EXISTS idx_last_updated ON pdf_metadata(last_updated DESC)')
+            # Upsert, not REPLACE: REPLACE skips the delete trigger.
+            conn.execute(
+                f"INSERT INTO pdf_metadata ({', '.join(_STORED)}) "
+                f"VALUES ({', '.join(':' + c for c in _STORED)}) "
+                f"ON CONFLICT(file_hash) DO UPDATE SET {updates}, "
+                "fail_count = 0, last_updated = CURRENT_TIMESTAMP",
+                values,
+            )
 
-    def ping(self) -> bool:
-        """Lightweight connectivity check for health probes."""
-        try:
-            self._get_connection().execute("SELECT 1").fetchone()
-            return True
-        except Exception as e:
-            logger.error(f"Database ping failed: {e}")
-            return False
+    def record_failure(self, file_hash: str, filename: str, file_path: str,
+                       file_size: int, mtime: float, error: str) -> int:
+        """Note a failed read; returns the failures so far.
 
-    def store_metadata(self, metadata: Dict[str, Any]) -> bool:
+        Metadata from an earlier success is kept.
         """
-        Insert or update PDF metadata in database.
+        with self._transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO pdf_metadata
+                    (file_hash, filename, tags, error, file_path, file_size, mtime, fail_count)
+                VALUES (?, ?, '[]', ?, ?, ?, ?, 1)
+                ON CONFLICT(file_hash) DO UPDATE SET
+                    error = excluded.error, fail_count = fail_count + 1
+                """,
+                (file_hash, filename, error, file_path, file_size, mtime),
+            )
+            return conn.execute("SELECT fail_count FROM pdf_metadata WHERE file_hash = ?",
+                                (file_hash,)).fetchone()[0]
 
-        Uses ON CONFLICT ... DO UPDATE rather than INSERT OR REPLACE so the
-        FTS UPDATE trigger fires and the old index row is removed cleanly
-        (REPLACE deletes the row without firing the DELETE trigger).
+    def reset_failures(self) -> None:
+        """Give every failed document a fresh set of attempts."""
+        with self._transaction() as conn:
+            conn.execute("UPDATE pdf_metadata SET fail_count = 0 WHERE error IS NOT NULL")
 
-        Args:
-            metadata: Dictionary with PDF metadata
+    def mark_outdated(self, file_hash: str | None = None) -> None:
+        """Queue one document, or all of them, to be read again."""
+        with self._transaction() as conn:
+            if file_hash is None:
+                conn.execute("UPDATE pdf_metadata SET index_version = 0")
+            else:
+                conn.execute(
+                    "UPDATE pdf_metadata SET index_version = 0 WHERE file_hash = ?", (file_hash,)
+                )
 
-        Returns:
-            True if stored successfully, False otherwise
+    def get_metadata(self, file_hash: str) -> dict[str, Any] | None:
+        row = self._get_connection().execute(
+            "SELECT * FROM pdf_metadata WHERE file_hash = ?", (file_hash,)
+        ).fetchone()
+        return self._to_dict(row, full_text=True) if row else None
+
+    def delete_metadata(self, file_hash: str) -> None:
+        with self._transaction() as conn:
+            conn.execute("DELETE FROM pdf_metadata WHERE file_hash = ?", (file_hash,))
+            conn.execute("DELETE FROM vault_files WHERE file_hash = ?", (file_hash,))
+
+    @staticmethod
+    def _to_dict(row: sqlite3.Row, full_text: bool = False) -> dict[str, Any]:
+        doc = {
+            "file_hash": row["file_hash"],
+            "filename": row["filename"],
+            "subject": row["subject"] or "",
+            "summary": row["summary"] or "",
+            "date": row["date"],
+            "sender": row["sender"] or "",
+            "recipient": row["recipient"] or "",
+            "document_type": row["document_type"] or "",
+            "tags": json.loads(row["tags"]) if row["tags"] else [],
+            "error": row["error"],
+            "last_updated": row["last_updated"],
+            "file_path": row["file_path"],
+            "file_size": row["file_size"],
+            "mtime": row["mtime"],
+            "page_count": row["page_count"],
+            "pages_read": row["pages_read"],
+        }
+        if full_text:
+            doc["full_text"] = row["full_text"] or ""
+        return doc
+
+    # ----------------------------------------------------------- vault files
+
+    def get_files(self) -> dict[str, dict[str, Any]]:
+        """Known files: path -> {hash, size, mtime}."""
+        rows = self._get_connection().execute("SELECT path, file_hash, size, mtime FROM vault_files")
+        return {r["path"]: {"hash": r["file_hash"], "size": r["size"], "mtime": r["mtime"]}
+                for r in rows}
+
+    def upsert_file(self, path: str, file_hash: str, size: int, mtime: float) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                "INSERT INTO vault_files(path, file_hash, size, mtime) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(path) DO UPDATE SET file_hash = excluded.file_hash, "
+                "size = excluded.size, mtime = excluded.mtime",
+                (path, file_hash, size, mtime),
+            )
+
+    def remove_files(self, paths: list[str]) -> None:
+        with self._transaction() as conn:
+            conn.executemany("DELETE FROM vault_files WHERE path = ?", [(p,) for p in paths])
+
+    def reconcile_documents(self) -> int:
+        """Match documents to the files that hold them.
+
+        Documents without any file left are deleted; documents whose displayed
+        file is gone or now holds something else move to a remaining copy.
+        Returns the number of deleted documents.
         """
-        try:
-            with self._transaction() as conn:
-                conn.execute('''
-                    INSERT INTO pdf_metadata
-                    (file_hash, filename, subject, summary, date, sender, recipient, document_type, tags, full_text, error, file_path, file_size, mtime)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(file_hash) DO UPDATE SET
-                        filename = excluded.filename,
-                        subject = excluded.subject,
-                        summary = excluded.summary,
-                        date = excluded.date,
-                        sender = excluded.sender,
-                        recipient = excluded.recipient,
-                        document_type = excluded.document_type,
-                        tags = excluded.tags,
-                        full_text = excluded.full_text,
-                        error = excluded.error,
-                        file_path = excluded.file_path,
-                        file_size = excluded.file_size,
-                        mtime = excluded.mtime,
-                        last_updated = CURRENT_TIMESTAMP
-                ''', (
-                    metadata.get('file_hash'),
-                    metadata.get('filename'),
-                    metadata.get('subject'),
-                    metadata.get('summary'),
-                    metadata.get('date'),
-                    metadata.get('sender'),
-                    metadata.get('recipient'),
-                    metadata.get('document_type'),
-                    json.dumps(metadata.get('tags', [])),
-                    metadata.get('full_text'),
-                    metadata.get('error'),
-                    metadata.get('file_path'),
-                    metadata.get('file_size'),
-                    metadata.get('mtime')
-                ))
-            return True
-        except Exception as e:
-            logger.error(f"Error storing metadata: {e}")
-            return False
-    
-    def get_file_cache(self) -> Dict[str, Dict[str, Any]]:
+        with self._transaction() as conn:
+            deleted = conn.execute(
+                "DELETE FROM pdf_metadata WHERE file_hash NOT IN (SELECT file_hash FROM vault_files)"
+            ).rowcount
+            moved = conn.execute("""
+                SELECT m.file_hash, MIN(f.path) AS path, f.size, f.mtime
+                FROM pdf_metadata m JOIN vault_files f ON f.file_hash = m.file_hash
+                WHERE NOT EXISTS (SELECT 1 FROM vault_files v
+                                  WHERE v.path = m.file_path AND v.file_hash = m.file_hash)
+                GROUP BY m.file_hash
+            """).fetchall()
+            for row in moved:
+                name = row["path"].replace("\\", "/").rsplit("/", 1)[-1]
+                conn.execute(
+                    "UPDATE pdf_metadata SET file_path = ?, filename = ?, file_size = ?, mtime = ? "
+                    "WHERE file_hash = ?",
+                    (row["path"], name, row["size"], row["mtime"], row["file_hash"]),
+                )
+            return deleted
+
+    def get_work(self, include_outdated: bool) -> tuple[list[dict[str, Any]], int]:
+        """Documents that still need reading, most urgent first, and the total.
+
+        Order: new, then failed, then outdated; newest file first within each.
         """
-        Retrieve a mapping of file_path -> {hash, size, mtime} for fast verification.
-        
-        Returns:
-            Dictionary where KEY=file_path, VALUE={hash, size, mtime}
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.execute('''
-                SELECT file_path, file_hash, file_size, mtime FROM pdf_metadata WHERE file_path IS NOT NULL
-            ''')
-            return {row[0]: {'hash': row[1], 'size': row[2], 'mtime': row[3]} for row in cursor.fetchall()}
-        except Exception as e:
-            logger.error(f"Error retrieving file cache: {e}")
-            return {}
-    
-    def get_all_hashes(self) -> Set[str]:
-        """Retrieve all known file hashes as a set for fast lookup."""
-        try:
-            conn = self._get_connection()
-            cursor = conn.execute('SELECT file_hash FROM pdf_metadata')
-            return {row[0] for row in cursor.fetchall()}
-        except Exception as e:
-            logger.error(f"Error retrieving hashes: {e}")
-            return set()
-    
-    def get_metadata(self, file_hash: str) -> Optional[Dict[str, Any]]:
-        """
-        Retrieve metadata by file hash.
-        
-        Args:
-            file_hash: SHA-256 hash of the file
-            
-        Returns:
-            Metadata dictionary or None if not found
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.execute('SELECT * FROM pdf_metadata WHERE file_hash = ?', (file_hash,))
-            row = cursor.fetchone()
-            if row:
-                return {
-                    'file_hash': row['file_hash'],
-                    'filename': row['filename'],
-                    'subject': row['subject'] or '',
-                    'summary': row['summary'] or '',
-                    'date': row['date'],
-                    'sender': row['sender'] or '',
-                    'recipient': row['recipient'] or '',
-                    'document_type': row['document_type'] or '',
-                    'tags': json.loads(row['tags']) if row['tags'] else [],
-                    'full_text': row['full_text'] or '',
-                    'error': row['error'],
-                    'last_updated': row['last_updated'],
-                    'file_path': row['file_path'],
-                    'file_size': row['file_size'],
-                    'mtime': row['mtime']
-                }
-        except Exception as e:
-            logger.error(f"Error retrieving metadata: {e}")
-        return None
-    
+        rows = self._get_connection().execute("""
+            SELECT f.file_hash, MIN(f.path) AS path, f.size, MAX(f.mtime) AS mtime,
+                   m.file_hash IS NULL AS is_new, m.error, m.fail_count, m.index_version
+            FROM vault_files f LEFT JOIN pdf_metadata m ON m.file_hash = f.file_hash
+            GROUP BY f.file_hash
+        """).fetchall()
+        work = []
+        for row in rows:
+            if row["is_new"]:
+                rank = 0
+            elif row["error"]:
+                if row["fail_count"] >= MAX_FAILURES:
+                    continue
+                rank = 1
+            elif include_outdated and row["index_version"] < INDEX_VERSION:
+                rank = 2
+            else:
+                continue
+            work.append({"file_hash": row["file_hash"], "path": row["path"], "size": row["size"],
+                         "mtime": row["mtime"] or 0, "rank": rank})
+        work.sort(key=lambda w: (w["rank"], -w["mtime"], w["path"]))
+        return work, len(rows)
+
+    # ---------------------------------------------------------------- search
+
     @staticmethod
     def _build_fts_query(query: str) -> str:
-        """Turn user input into a safe FTS5 prefix query.
+        """Turn user input into a safe FTS5 query: every word, as a prefix."""
+        words = "".join(ch if ch.isalnum() else " " for ch in query or "").split()
+        return " ".join(f'"{word}"*' for word in words)
 
-        Each whitespace-separated term is wrapped as a quoted prefix phrase;
-        embedded double quotes are doubled, and terms that are only quotes
-        or punctuation are dropped. An empty result means "no text query".
-        """
-        terms = []
-        for raw in (query or "").split():
-            cleaned = "".join(ch for ch in raw if ch.isalnum() or ch in "-_.")
-            if not cleaned:
-                continue
-            terms.append('"' + cleaned.replace('"', '""') + '"*')
-        return " ".join(terms)
+    def search_metadata(self, query: str = "", limit: int = 50, offset: int = 0,
+                        document_type: str | None = None, sender: str | None = None,
+                        date_from: str | None = None, date_to: str | None = None,
+                        sort_by: str = "relevance", sort_order: str = "desc") -> dict[str, Any]:
+        """Search documents. Relevance 'desc' means best match first."""
+        if sort_order not in ("asc", "desc"):
+            raise ValueError("sort_order must be asc or desc")
+        if sort_by != "relevance" and sort_by not in _SORT_COLUMNS:
+            raise ValueError(f"sort_by must be relevance or one of {sorted(_SORT_COLUMNS)}")
 
-    def search_metadata(self, query: str, limit: int = 50, offset: int = 0,
-                       document_type: Optional[str] = None,
-                       sender: Optional[str] = None,
-                       date_from: Optional[str] = None,
-                       date_to: Optional[str] = None,
-                       sort_by: str = 'relevance',
-                       sort_order: str = 'desc') -> Dict[str, Any]:
-        """
-        Search metadata using FTS5 with filters and pagination.
-        
-        Args:
-            query: Search query string
-            limit: Maximum number of results
-            offset: Result offset for pagination
-            document_type: Optional filter by document type
-            sender: Optional filter by sender
-            date_from: Optional filter from date
-            date_to: Optional filter to date
-            sort_by: Sort field (relevance, date, filename, last_updated)
-            sort_order: Sort order (asc, desc)
-            
-        Returns:
-            Dictionary with results, total, limit, offset, has_more
-        """
-        try:
-            conn = self._get_connection()
-            
-            search_terms = self._build_fts_query(query)
+        terms = self._build_fts_query(query)
+        if (query or "").strip() and not terms:
+            return {"results": [], "total": 0, "limit": limit, "offset": offset, "has_more": False}
 
-            # If no usable search query, use direct query on pdf_metadata (no FTS5 needed)
-            if not search_terms:
-                # Build WHERE clause for filters
-                conditions = []
-                params = []
-                
-                if document_type:
-                    conditions.append('document_type = ?')
-                    params.append(document_type)
-                if sender:
-                    conditions.append('sender LIKE ?')
-                    params.append(f'%{sender}%')
-                if date_from:
-                    conditions.append('date >= ?')
-                    params.append(date_from)
-                if date_to:
-                    conditions.append('date <= ?')
-                    params.append(date_to)
-                
-                where_clause = 'WHERE ' + ' AND '.join(conditions) if conditions else ''
-                
-                # Determine sort
-                if sort_by == 'date':
-                    order_clause = f'ORDER BY date {sort_order.upper()}'
-                elif sort_by == 'filename':
-                    order_clause = f'ORDER BY filename {sort_order.upper()}'
-                else:  # last_updated or relevance (no ranking without search)
-                    order_clause = f'ORDER BY last_updated {sort_order.upper()}'
-                
-                # Count total
-                count_query = f'SELECT COUNT(*) FROM pdf_metadata {where_clause}'
-                cursor = conn.execute(count_query, params)
-                total = cursor.fetchone()[0]
-                
-                # Get results with pagination
-                data_query = f'SELECT * FROM pdf_metadata {where_clause} {order_clause} LIMIT ? OFFSET ?'
-                params.extend([limit + 1, offset])
-                cursor = conn.execute(data_query, params)
-                rows = cursor.fetchall()
-                
-                has_more = len(rows) > limit
-                results = rows[:limit]
-                
-                documents = []
-                for row in results:
-                    doc = {
-                        'file_hash': row['file_hash'],
-                        'filename': row['filename'],
-                        'subject': row['subject'] or '',
-                        'summary': row['summary'] or '',
-                        'date': row['date'],
-                        'sender': row['sender'] or '',
-                        'recipient': row['recipient'] or '',
-                        'document_type': row['document_type'] or '',
-                        'tags': json.loads(row['tags']) if row['tags'] else [],
-                        'error': row['error'],
-                        'last_updated': row['last_updated'],
-                        'file_path': row['file_path'],
-                        'file_size': row['file_size'],
-                        'mtime': row['mtime']
-                    }
-                    documents.append(doc)
-                
-                return {
-                    'results': documents,
-                    'total': total,
-                    'limit': limit,
-                    'offset': offset,
-                    'has_more': has_more
-                }
-            
-            # Use FTS5 for search queries
-            base_query = '''
-                SELECT pm.*, bm25(pdf_search) as relevance
-                FROM pdf_metadata pm
-                JOIN pdf_search ON pm.rowid = pdf_search.rowid
-                WHERE pdf_search MATCH ?
-            '''
-            
-            params = [search_terms]
-            
-            # Add filters
-            conditions = []
-            if document_type:
-                conditions.append('pm.document_type = ?')
-                params.append(document_type)
-            if sender:
-                conditions.append('pm.sender LIKE ?')
-                params.append(f'%{sender}%')
-            if date_from:
-                conditions.append('pm.date >= ?')
-                params.append(date_from)
-            if date_to:
-                conditions.append('pm.date <= ?')
-                params.append(date_to)
-            
-            if conditions:
-                base_query += ' AND ' + ' AND '.join(conditions)
-            
-            # Count total results (use same filters)
-            count_query = base_query.replace('SELECT pm.*, bm25(pdf_search) as relevance', 'SELECT COUNT(*)')
-            cursor = conn.execute(count_query, params)
-            total = cursor.fetchone()[0]
-            
-            # Add sorting
-            if sort_by == 'relevance':
-                order_clause = f'ORDER BY relevance {sort_order.upper()}'
-            elif sort_by == 'date':
-                order_clause = f'ORDER BY pm.date {sort_order.upper()}'
-            elif sort_by == 'filename':
-                order_clause = f'ORDER BY pm.filename {sort_order.upper()}'
-            else:  # last_updated
-                order_clause = f'ORDER BY pm.last_updated {sort_order.upper()}'
-            
-            # Add pagination
-            params.extend([limit + 1, offset])  # Fetch one extra to check has_more
-            final_query = f'{base_query} {order_clause} LIMIT ? OFFSET ?'
-            
-            cursor = conn.execute(final_query, params)
-            rows = cursor.fetchall()
-            
-            has_more = len(rows) > limit
-            results = rows[:limit]
-            
-            documents = []
-            for row in results:
-                doc = {
-                    'file_hash': row['file_hash'],
-                    'filename': row['filename'],
-                    'subject': row['subject'] or '',
-                    'summary': row['summary'] or '',
-                    'date': row['date'],
-                    'sender': row['sender'] or '',
-                    'recipient': row['recipient'] or '',
-                    'document_type': row['document_type'] or '',
-                    'tags': json.loads(row['tags']) if row['tags'] else [],
-                    'error': row['error'],
-                    'last_updated': row['last_updated'],
-                    'file_path': row['file_path'],
-                    'file_size': row['file_size'],
-                    'mtime': row['mtime'],
-                    'relevance_score': -row['relevance'] if row['relevance'] else 0  # bm25 returns negative
-                }
-                documents.append(doc)
-            
-            return {
-                'results': documents,
-                'total': total,
-                'limit': limit,
-                'offset': offset,
-                'has_more': has_more
-            }
-            
-        except Exception as e:
-            logger.error(f"Error searching metadata: {e}")
-            return {'results': [], 'total': 0, 'limit': limit, 'offset': offset, 'has_more': False}
-    
+        source, extra = "pdf_metadata pm", ""
+        conditions: list[str] = []
+        params: list[Any] = []
+        if terms:
+            source += " JOIN pdf_search ON pm.rowid = pdf_search.rowid"
+            weights = ", ".join(str(w) for w in _FTS_WEIGHTS.values())
+            extra = (f", bm25(pdf_search, {weights}) AS relevance"
+                     ", snippet(pdf_search, -1, '', '', ' … ', 24) AS snippet")
+            conditions.append("pdf_search MATCH ?")
+            params.append(terms)
+        for clause, value in (
+            ("pm.document_type = ?", document_type),
+            ("pm.sender LIKE ?", f"%{sender}%" if sender else None),
+            ("pm.date >= ?", date_from),
+            ("pm.date <= ?", date_to),
+        ):
+            if value:
+                conditions.append(clause)
+                params.append(value)
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
+        if sort_by == "relevance" and terms:
+            # bm25 is lower for better matches
+            order = f"relevance {'ASC' if sort_order == 'desc' else 'DESC'}"
+        else:
+            column = "last_updated" if sort_by == "relevance" else sort_by
+            order = f"pm.{column} {sort_order.upper()}"
+
+        conn = self._get_connection()
+        total = conn.execute(f"SELECT COUNT(*) FROM {source} {where}", params).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT pm.*{extra} FROM {source} {where} ORDER BY {order}, pm.rowid LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+
+        results = []
+        for row in rows:
+            doc = self._to_dict(row)
+            if terms:
+                doc["relevance_score"] = -row["relevance"]
+                doc["snippet"] = " ".join((row["snippet"] or "").split())
+            results.append(doc)
+        return {"results": results, "total": total, "limit": limit, "offset": offset,
+                "has_more": offset + len(results) < total}
+
     def get_all_metadata(self, limit: int = 1000, offset: int = 0,
-                        sort_by: str = 'last_updated', sort_order: str = 'desc') -> Dict[str, Any]:
-        """
-        Get all metadata entries with pagination.
-        
-        Args:
-            limit: Maximum number of results
-            offset: Result offset for pagination
-            sort_by: Sort field
-            sort_order: Sort order (asc, desc)
-            
-        Returns:
-            Dictionary with results, total, limit, offset, has_more
-        """
-        try:
-            conn = self._get_connection()
-            
-            # Get total count
-            cursor = conn.execute('SELECT COUNT(*) FROM pdf_metadata')
-            total = cursor.fetchone()[0]
-            
-            # Validate sort field
-            valid_sorts = {'last_updated', 'date', 'filename', 'document_type'}
-            if sort_by not in valid_sorts:
-                sort_by = 'last_updated'
-            
-            order_clause = f'ORDER BY {sort_by} {sort_order.upper()}'
-            
-            # Fetch with pagination
-            cursor = conn.execute(
-                f'SELECT * FROM pdf_metadata {order_clause} LIMIT ? OFFSET ?',
-                (limit + 1, offset)
-            )
-            rows = cursor.fetchall()
-            
-            has_more = len(rows) > limit
-            results = rows[:limit]
-            
-            documents = []
-            for row in results:
-                doc = {
-                    'file_hash': row['file_hash'],
-                    'filename': row['filename'],
-                    'subject': row['subject'] or '',
-                    'summary': row['summary'] or '',
-                    'date': row['date'],
-                    'sender': row['sender'] or '',
-                    'recipient': row['recipient'] or '',
-                    'document_type': row['document_type'] or '',
-                    'tags': json.loads(row['tags']) if row['tags'] else [],
-                    'error': row['error'],
-                    'last_updated': row['last_updated'],
-                    'file_path': row['file_path'],
-                    'file_size': row['file_size'],
-                    'mtime': row['mtime']
-                }
-                documents.append(doc)
-            
-            return {
-                'results': documents,
-                'total': total,
-                'limit': limit,
-                'offset': offset,
-                'has_more': has_more
-            }
-            
-        except Exception as e:
-            logger.error(f"Error getting all metadata: {e}")
-            return {'results': [], 'total': 0, 'limit': limit, 'offset': offset, 'has_more': False}
-    
-    def delete_metadata(self, file_hash: str) -> bool:
-        """
-        Delete a single metadata entry by file hash.
-        
-        Args:
-            file_hash: SHA-256 hash of the file to delete
-            
-        Returns:
-            True if deleted successfully, False otherwise
-        """
-        try:
-            with self._transaction() as conn:
-                conn.execute('DELETE FROM pdf_metadata WHERE file_hash = ?', (file_hash,))
-            return True
-        except Exception as e:
-            logger.error(f"Error deleting metadata: {e}")
-            return False
-    
-    def delete_metadata_by_path(self, file_path: str) -> bool:
-        """Delete the metadata entry whose indexed file lives at file_path."""
-        try:
-            with self._transaction() as conn:
-                cursor = conn.execute('DELETE FROM pdf_metadata WHERE file_path = ?', (file_path,))
-                return cursor.rowcount > 0
-        except Exception as e:
-            logger.error(f"Error deleting metadata for {file_path}: {e}")
-            return False
+                         sort_by: str = "last_updated", sort_order: str = "desc") -> dict[str, Any]:
+        return self.search_metadata("", limit, offset, sort_by=sort_by, sort_order=sort_order)
 
-    def delete_missing_files(self, existing_paths: Set[str], root: Optional[str] = None) -> int:
-        """Delete rows whose file_path is no longer present in existing_paths.
-
-        Args:
-            existing_paths: Paths currently found on disk.
-            root: Optional vault directory; when given, only paths under it are
-                  pruned so entries from a different mount are left alone.
-
-        Returns:
-            Number of removed entries.
-        """
-        prefix = None
-        if root:
-            normalized = os.path.normpath(root).rstrip(os.sep) + os.sep
-            variants = {normalized, normalized.replace(os.sep, "/")}
-            if os.sep != "/":
-                variants.add(normalized.replace("\\", "/"))
-            prefix = tuple(variants)
-
-        try:
-            with self._transaction() as conn:
-                rows = conn.execute(
-                    'SELECT file_hash, file_path FROM pdf_metadata WHERE file_path IS NOT NULL'
-                ).fetchall()
-                deleted = 0
-                for row in rows:
-                    path = row['file_path']
-                    if path in existing_paths:
-                        continue
-                    if prefix is not None and not path.startswith(prefix):
-                        continue
-                    conn.execute('DELETE FROM pdf_metadata WHERE file_hash = ?', (row['file_hash'],))
-                    deleted += 1
-                return deleted
-        except Exception as e:
-            logger.error(f"Error pruning missing files: {e}")
-            return 0
-
-    def delete_all_metadata(self) -> bool:
-        """
-        Delete all metadata entries from the database.
-        
-        Returns:
-            True if deleted successfully, False otherwise
-        """
-        try:
-            with self._transaction() as conn:
-                conn.execute('DELETE FROM pdf_metadata')
-            return True
-        except Exception as e:
-            logger.error(f"Error deleting all metadata: {e}")
-            return False
-    
-    def get_stats(self) -> Dict[str, Any]:
-        """
-        Get database statistics.
-        
-        Returns:
-            Dictionary with stats like total count, document types, etc.
-        """
-        try:
-            conn = self._get_connection()
-            
-            # Total count
-            cursor = conn.execute('SELECT COUNT(*) FROM pdf_metadata')
-            total = cursor.fetchone()[0]
-            
-            # Count by document type
-            cursor = conn.execute('''
-                SELECT document_type, COUNT(*) as count
-                FROM pdf_metadata
-                WHERE document_type IS NOT NULL AND document_type != ''
-                GROUP BY document_type
-                ORDER BY count DESC
-            ''')
-            types = {row[0]: row[1] for row in cursor.fetchall()}
-            
-            # Count with errors
-            cursor = conn.execute('SELECT COUNT(*) FROM pdf_metadata WHERE error IS NOT NULL')
-            errors = cursor.fetchone()[0]
-            
-            return {
-                'total': total,
-                'by_type': types,
-                'errors': errors
-            }
-        except Exception as e:
-            logger.error(f"Error getting stats: {e}")
-            return {'total': 0, 'by_type': {}, 'errors': 0}
-    
-    def get_document_types(self) -> List[str]:
-        """Get list of all document types for filtering."""
-        try:
-            conn = self._get_connection()
-            cursor = conn.execute('''
-                SELECT DISTINCT document_type FROM pdf_metadata 
-                WHERE document_type IS NOT NULL AND document_type != ''
-                ORDER BY document_type
-            ''')
-            return [row[0] for row in cursor.fetchall()]
-        except Exception as e:
-            logger.error(f"Error getting document types: {e}")
-            return []
-    
-    def get_senders(self, limit: int = 100) -> List[str]:
-        """Get list of all senders for autocomplete."""
-        try:
-            conn = self._get_connection()
-            cursor = conn.execute('''
-                SELECT DISTINCT sender FROM pdf_metadata 
-                WHERE sender IS NOT NULL AND sender != ''
-                ORDER BY sender
-                LIMIT ?
-            ''', (limit,))
-            return [row[0] for row in cursor.fetchall()]
-        except Exception as e:
-            logger.error(f"Error getting senders: {e}")
-            return []
-    
-    def get_indexing_status(self) -> Dict[str, Any]:
-        """
-        Get current indexing status from database.
-        
-        Returns:
-            Dictionary with indexing status
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.execute('SELECT * FROM indexing_status WHERE id = 1')
-            row = cursor.fetchone()
-            if row:
-                return {
-                    'is_running': bool(row['is_running']),
-                    'current_file': row['current_file'] or '',
-                    'processed': row['processed'] or 0,
-                    'total': row['total'] or 0,
-                    'skipped': row['skipped'] or 0,
-                    'errors': row['errors'] or 0,
-                    'last_directory': row['last_directory'] or '',
-                    'stop_requested': bool(row['stop_requested'])
-                }
-        except Exception as e:
-            logger.error(f"Error getting indexing status: {e}")
+    def get_stats(self) -> dict[str, Any]:
+        conn = self._get_connection()
+        one = lambda sql, *args: conn.execute(sql, args).fetchone()[0]  # noqa: E731
+        by_type = conn.execute("""
+            SELECT document_type, COUNT(*) AS n FROM pdf_metadata
+            WHERE document_type IS NOT NULL AND document_type != ''
+            GROUP BY document_type ORDER BY n DESC, document_type
+        """)
         return {
-            'is_running': False,
-            'current_file': '',
-            'processed': 0,
-            'total': 0,
-            'skipped': 0,
-            'errors': 0,
-            'last_directory': '',
-            'stop_requested': False
+            "total": one("SELECT COUNT(*) FROM pdf_metadata"),
+            "by_type": {row[0]: row[1] for row in by_type},
+            "errors": one("SELECT COUNT(*) FROM pdf_metadata WHERE error IS NOT NULL"),
+            "outdated": one(
+                "SELECT COUNT(*) FROM pdf_metadata WHERE error IS NULL AND index_version < ?",
+                INDEX_VERSION),
         }
-    
-    def update_indexing_status(self, status: Dict[str, Any]) -> bool:
-        """
-        Update indexing status in database.
-        
-        Args:
-            status: Dictionary with status fields to update
-            
-        Returns:
-            True if updated successfully, False otherwise
-        """
-        try:
-            allowed_fields = {'is_running', 'current_file', 'processed', 'total', 
-                            'skipped', 'errors', 'last_directory', 'stop_requested'}
-            
-            fields = []
-            values = []
-            for key, value in status.items():
-                if key in allowed_fields:
-                    fields.append(f"{key} = ?")
-                    values.append(value)
-            
-            if fields:
-                with self._transaction() as conn:
-                    query = f"UPDATE indexing_status SET {', '.join(fields)}, updated_at = CURRENT_TIMESTAMP WHERE id = 1"
-                    conn.execute(query, values)
-            return True
-        except Exception as e:
-            logger.error(f"Error updating indexing status: {e}")
-            return False
-    
-    def reset_indexing_status(self) -> bool:
-        """
-        Reset indexing status to defaults.
-        
-        Returns:
-            True if reset successfully, False otherwise
-        """
-        return self.update_indexing_status({
-            'is_running': False,
-            'current_file': '',
-            'processed': 0,
-            'total': 0,
-            'skipped': 0,
-            'errors': 0,
-            'last_directory': '',
-            'stop_requested': False
-        })
-    
-    def update_file_path(self, file_hash: str, file_path: str,
-                          file_size: int = None, mtime: float = None) -> bool:
-        """
-        Update the file path (and optionally size/mtime) for an existing document
-        without re-running vision analysis. Used for deduplication when the same
-        content is found at a new path.
 
-        Args:
-            file_hash: SHA-256 hash of the document
-            file_path: New file path
-            file_size: Optional new file size
-            mtime: Optional new modification time
+    def get_failures(self) -> list[dict[str, Any]]:
+        rows = self._get_connection().execute(
+            "SELECT file_hash, filename, error FROM pdf_metadata WHERE error IS NOT NULL "
+            "ORDER BY filename")
+        return [dict(row) for row in rows]
 
-        Returns:
-            True if updated successfully, False otherwise
-        """
-        try:
-            fields = ['file_path = ?']
-            values = [file_path]
-            if file_size is not None:
-                fields.append('file_size = ?')
-                values.append(file_size)
-            if mtime is not None:
-                fields.append('mtime = ?')
-                values.append(mtime)
-            values.append(file_hash)
+    def get_document_types(self) -> list[str]:
+        return sorted(self.get_stats()["by_type"])
 
-            with self._transaction() as conn:
-                conn.execute(
-                    f"UPDATE pdf_metadata SET {', '.join(fields)}, "
-                    f"last_updated = CURRENT_TIMESTAMP WHERE file_hash = ?",
-                    values
-                )
-            return True
-        except Exception as e:
-            logger.error(f"Error updating file path: {e}")
-            return False
+    def get_senders(self, limit: int = 100) -> list[str]:
+        rows = self._get_connection().execute(
+            "SELECT DISTINCT sender FROM pdf_metadata WHERE sender IS NOT NULL AND sender != '' "
+            "ORDER BY sender LIMIT ?", (limit,))
+        return [row[0] for row in rows]
 
-    def close(self):
-        """Close the database connection."""
-        if hasattr(self._local, 'connection') and self._local.connection:
-            self._local.connection.close()
-            self._local.connection = None
+    # ----------------------------------------------------------------- state
+
+    def get_state(self, key: str, default: str = "") -> str:
+        row = self._get_connection().execute(
+            "SELECT value FROM app_state WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def set_state(self, key: str, value: str) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                "INSERT INTO app_state(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))

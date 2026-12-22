@@ -9,9 +9,9 @@ import re
 from flask import Blueprint, Response, jsonify, request, send_file
 from pydantic import ValidationError
 
-from .. import cached, get_db
 from ...config import settings
 from ...models import SearchQuery
+from .. import get_db
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +38,9 @@ def search():
         )
     except (ValueError, ValidationError) as e:
         return jsonify({'error': 'Invalid parameters', 'detail': str(e)}), 400
-    
+
     db = get_db()
-    
+
     try:
         # Always use search_metadata to support filters
         # When query is empty, it returns all documents with filters applied
@@ -55,7 +55,7 @@ def search():
             sort_by=query.sort_by,
             sort_order=query.sort_order
         )
-        
+
         return jsonify(result)
     except Exception as e:
         logger.error(f"Search error: {e}")
@@ -66,16 +66,19 @@ def search():
 def list_documents():
     """List all documents with pagination."""
     try:
-        limit = int(request.args.get('limit', 50))
-        offset = int(request.args.get('offset', 0))
-        sort_by = request.args.get('sort_by', 'last_updated')
-        sort_order = request.args.get('sort_order', 'desc')
-    except ValueError as e:
-        return jsonify({'error': 'Invalid parameters'}), 400
-    
-    db = get_db()
-    result = db.get_all_metadata(limit=limit, offset=offset, sort_by=sort_by, sort_order=sort_order)
-    return jsonify(result)
+        query = SearchQuery(
+            limit=request.args.get('limit', 50),
+            offset=request.args.get('offset', 0),
+            sort_by=request.args.get('sort_by', 'last_updated'),
+            sort_order=request.args.get('sort_order', 'desc')
+        )
+    except ValidationError as e:
+        return jsonify({'error': 'Invalid parameters', 'detail': str(e)}), 400
+
+    return jsonify(get_db().get_all_metadata(
+        limit=query.limit, offset=query.offset,
+        sort_by=query.sort_by, sort_order=query.sort_order
+    ))
 
 
 @api_bp.route('/pdf/<file_hash>')
@@ -84,20 +87,20 @@ def serve_pdf(file_hash):
     # Validate hash format
     if not re.match(r'^[a-fA-F0-9]{64}$', file_hash):
         return jsonify({'error': 'Invalid hash format'}), 400
-    
+
     file_hash = file_hash.lower()
-    
+
     db = get_db()
     metadata = db.get_metadata(file_hash)
-    
+
     if not metadata:
         return jsonify({'error': 'Document not found'}), 404
-    
+
     file_path = metadata.get('file_path') or metadata.get('filename')
-    
+
     if not file_path:
         return jsonify({'error': 'File path not found in metadata'}), 404
-    
+
     # Security: Validate path is within vault directory (commonpath, not a
     # bare prefix check, so /data/pdfs-other cannot masquerade as /data/pdfs)
     try:
@@ -114,10 +117,10 @@ def serve_pdf(file_hash):
     except Exception as e:
         logger.error(f"Path validation error: {e}")
         return jsonify({'error': 'Invalid file path'}), 500
-    
+
     if not os.path.exists(real_path):
         return jsonify({'error': 'File not found on disk'}), 404
-    
+
     try:
         return send_file(
             real_path,
@@ -136,19 +139,18 @@ def get_document(file_hash):
     """Get document metadata by hash."""
     if not re.match(r'^[a-fA-F0-9]{64}$', file_hash):
         return jsonify({'error': 'Invalid hash format'}), 400
-    
+
     file_hash = file_hash.lower()
     db = get_db()
     metadata = db.get_metadata(file_hash)
-    
+
     if not metadata:
         return jsonify({'error': 'Document not found'}), 404
-    
+
     return jsonify(metadata)
 
 
 @api_bp.route('/stats')
-@cached(timeout=10)
 def get_stats():
     """Get database statistics."""
     db = get_db()
@@ -156,11 +158,10 @@ def get_stats():
 
 
 @api_bp.route('/config')
-@cached(timeout=30)
 def get_config():
     """Return system configuration."""
     db = get_db()
-    
+
     return jsonify({
         'database_path': os.path.abspath(db.db_path),
         'ollama_url': settings.ollama_url,
@@ -194,15 +195,16 @@ def get_senders():
 def ollama_status():
     """Check Ollama service status."""
     import requests as req
-    
+
     try:
         response = req.get(f"{settings.ollama_url}/api/tags", timeout=5)
-        
+
         if response.status_code == 200:
             data = response.json()
             models = [m.get('name', '') for m in data.get('models', [])]
-            model_available = settings.ollama_model in models
-            
+            model_available = (settings.ollama_model in models
+                               or f'{settings.ollama_model}:latest' in models)
+
             return jsonify({
                 'status': 'running',
                 'url': settings.ollama_url,
@@ -246,30 +248,30 @@ def export_documents():
     """Export documents as JSON or CSV."""
     db = get_db()
     format_type = request.args.get('format', 'json').lower()
-    
+
     # Get all documents (reasonable limit for export)
-    result = db.get_all_metadata(limit=10000)
+    result = db.get_all_metadata(limit=1_000_000)
     documents = result['results']
-    
+
     if format_type == 'json':
         return jsonify(documents)
     elif format_type == 'csv':
         import csv
         from io import StringIO
-        
+
         output = StringIO()
         if not documents:
             return jsonify({'error': 'No documents to export'}), 404
-        
-        fieldnames = ['file_hash', 'filename', 'subject', 'date', 'sender', 
+
+        fieldnames = ['file_hash', 'filename', 'subject', 'date', 'sender',
                       'recipient', 'document_type', 'tags', 'file_path']
         writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction='ignore')
         writer.writeheader()
-        
+
         for doc in documents:
             doc['tags'] = ';'.join(doc.get('tags', []))
             writer.writerow(doc)
-        
+
         output.seek(0)
         return Response(
             output.getvalue(),

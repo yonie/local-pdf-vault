@@ -16,17 +16,15 @@ LocalPDFVault is a self-hosted "Vault" application that uses local AI vision mod
 
 ### 🌐 Web Interface
 - **Modern Search UI** - Clean, responsive design for all devices
-- **Instant Search** - Real-time fuzzy search with intelligent relevance ranking
+- **Instant Search** - Full-text search with the best matches first
 - **PDF Preview** - Built-in viewer with zoom, pan, and page navigation
-- **Turbo Sync** - High-performance "Smart Sync" pipeline rescans 1,000+ files in < 2 seconds
-- **One-Button Update** - Keep your index in sync with your files with a single click
+- **Automatic Updates** - New, changed, moved and deleted files are picked up on their own
 - **Dark Mode** - Professional, eye-friendly interface
 
 ### 🤖 AI Intelligence
-- **Smart Sync Technology** - Uses parallel directory scanning and stat-based caching to detect changes instantly
-- **Vision Model Analysis** - "Reads" your PDFs using local Ollama models
-- **Smart Metadata** - Extracts subject, summary, dates, sender/recipient, and type
-- **Auto-Tagging** - Generates relevant categorization tags automatically
+- **Reads Every Page** - A local vision model transcribes each page and describes logos, photos and promotional content
+- **Useful Summaries** - One summary per document, based on all its pages, with the amounts, dates and deadlines that matter
+- **Smart Metadata** - Subject, date, sender, recipient, type and tags
 - **100% Private** - All processing happens locally on your hardware
 
 ### 🔒 Security & Safety
@@ -56,19 +54,13 @@ ollama pull qwen3.8:latest
 
 ### 2. Configure your Vault
 
-Edit `docker-compose.yml` to point to your PDF collection. You must map your local folder to `/data/pdfs:ro` inside the container.
+Create a file named `.env` next to `docker-compose.yml` with the folder that holds your PDFs:
 
-**Examples for different Operating Systems:**
-
-- **Windows**: `- D:\Documents:/data/pdfs:ro` or `- C:\Users\Name\Documents:/data/pdfs:ro`
-- **macOS**: `- /Users/name/Documents/PDFs:/data/pdfs:ro`
-- **Linux**: `- /home/name/documents:/data/pdfs:ro` or `- /mnt/nas/archive:/data/pdfs:ro`
-
-```yaml
-    volumes:
-      - ./pdfscanner.db:/app/pdfscanner.db
-      - /path/to/your/pdfs:/data/pdfs:ro  # Replace with your actual host path
 ```
+PDF_VAULT_PATH=/path/to/your/pdfs
+```
+
+On Windows: `PDF_VAULT_PATH=D:\Documents`. The folder is mounted read-only. The index is kept in `./data`.
 
 ### 3. Launch
 
@@ -81,9 +73,9 @@ Open your browser to **http://localhost:4337**
 
 ### 4. Indexing
 
-1.  Click **"⚙️ Manage Index"**
-2.  Click **"🔄 Update Index"**
-3.  The AI will now begin analyzing your documents. Results will appear in the search view as they are processed.
+New files are indexed on their own. **Update Index** (under Manage Index) also retries documents that failed and
+re-reads documents indexed by an older version. Every page is read by the model, so a large archive takes days;
+indexing continues where it was after a restart, and new files go first.
 
 ---
 
@@ -116,9 +108,12 @@ Configure these in `docker-compose.yml`:
 - `OLLAMA_HOST`: Set to `host.docker.internal` to reach your host's Ollama.
 - `OLLAMA_MODEL`: Which vision model to use.
 - `SCAN_DIRECTORY`: Internal path to scan (default: `/data/pdfs`).
-- `MAX_PAGES_PER_END`: How many pages to scan for large PDFs (default: `3`).
-- `MAX_PARALLEL_HASHING`: Number of CPU workers for file hashing (default: `16`).
-- `MAX_PARALLEL_SCANNING`: Number of I/O workers for directory discovery (default: `128`).
+- `OLLAMA_NUM_CTX`: Context size (default: `196608`). Match what your Ollama server uses.
+- `OLLAMA_TIMEOUT`: Seconds without any response before a request counts as failed (default: `900`).
+- `MAX_PAGES`: Longer documents are read from both ends up to this many pages (default: `100`, `0` = no limit).
+- `WATCH_POLL_SECONDS`: How often the vault is checked for changes (default: `60`).
+- `LOG_LEVEL`: `INFO` shows progress per document and page, `DEBUG` adds model timings (default: `INFO`).
+- `DATABASE_PATH`: Location of the index.
 
 ---
 
@@ -155,7 +150,8 @@ LocalPDFVault includes an **MCP server** (`mcp_server.py`) for AI assistants to 
 
 ### Configuring MCP Clients
 
-The MCP server uses **stdio transport** - it runs as a local process and communicates via stdin/stdout.
+The MCP server uses **stdio transport** and passes requests on to the running web app, so LocalPDFVault must be running.
+It needs `pip install mcp requests`.
 
 #### OpenCode / Claude Desktop / Other MCP Clients
 
@@ -169,7 +165,7 @@ Add to your MCP configuration (e.g., `~/.config/opencode/opencode.json`):
       "type": "local",
       "enabled": true,
       "environment": {
-        "DATABASE_PATH": "/path/to/local-pdf-vault/pdfscanner.db"
+        "PDFVAULT_URL": "http://localhost:4337"
       }
     }
   }
