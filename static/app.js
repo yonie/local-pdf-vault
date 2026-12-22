@@ -1222,11 +1222,17 @@ class PDFViewer {
             this.currentPageWidth = viewport.width;
             this.currentPageHeight = viewport.height;
 
+            // Render at the display's pixel density, otherwise the canvas is
+            // upscaled by the browser on HiDPI screens and text looks blurry.
+            const dpr = window.devicePixelRatio || 1;
+
             const canvas = document.createElement('canvas');
             const context = canvas.getContext('2d');
 
-            canvas.height = viewport.height;
-            canvas.width = viewport.width;
+            canvas.width = Math.floor(viewport.width * dpr);
+            canvas.height = Math.floor(viewport.height * dpr);
+            canvas.style.width = Math.floor(viewport.width) + 'px';
+            canvas.style.height = Math.floor(viewport.height) + 'px';
             canvas.style.display = 'block';
             canvas.style.boxShadow = '0 4px 20px rgba(0, 0, 0, 0.5)';
 
@@ -1234,7 +1240,8 @@ class PDFViewer {
 
             const renderContext = {
                 canvasContext: context,
-                viewport: viewport
+                viewport: viewport,
+                transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null
             };
 
             await page.render(renderContext).promise;

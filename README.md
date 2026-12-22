@@ -51,7 +51,7 @@ git clone https://github.com/yonie/local-pdf-vault.git
 cd local-pdf-vault
 
 # Download the AI vision model
-ollama pull qwen3-vl:30b-a3b-instruct
+ollama pull qwen3.8:latest
 ```
 
 ### 2. Configure your Vault
@@ -105,8 +105,9 @@ Popular choices for the `OLLAMA_MODEL` environment variable:
 
 | Model | Size | Performance | Accuracy |
 |-------|------|-------------|----------|
-| `qwen3-vl:30b-a3b-instruct` | ~17GB | Fast | Excellent ⭐ |
-| `llama3.2-vision:11b` | ~7GB | Very Fast | Good |
+| `qwen3.8:latest` (27B) | ~17GB | Fast | Excellent ⭐ |
+| `qwen3-vl:30b-a3b-instruct` | ~17GB | Fast | Excellent |
+| `qwen3-vl:8b` | ~6GB | Very Fast | Good |
 | `llava:13b` | ~8GB | Fast | Good |
 
 ### Environment Variables

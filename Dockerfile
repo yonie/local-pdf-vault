@@ -1,32 +1,22 @@
-# Use an official Python slim image for a smaller footprint
-FROM python:3.11-slim
+FROM python:3.13-slim
 
-# Set environment variables
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 ENV WEB_PORT=4337
 ENV OLLAMA_HOST=host.docker.internal
 
-# Set work directory
 WORKDIR /app
 
-# Install system dependencies for PDF processing and watchdog
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install Python dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy project files
 COPY . .
 
-# Create directory for PDF storage (to be mounted)
 RUN mkdir -p /data/pdfs
 
-# Expose the web interface port
 EXPOSE 4337
 
-# Run the web application
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4337/healthz', timeout=4)"
+
 CMD ["python", "main.py"]

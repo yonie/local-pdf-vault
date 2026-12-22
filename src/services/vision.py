@@ -7,13 +7,36 @@ Handles communication with Ollama API for document metadata extraction.
 import base64
 import json
 import logging
+import os
 import re
-from typing import Dict, Any, Optional, List
+from typing import Any, Dict, List, Optional
+
 import requests
 
 from ..config import settings
 
 logger = logging.getLogger(__name__)
+
+# JSON schema handed to Ollama's structured-output mode so the vision model
+# is constrained to the metadata shape instead of us scraping braces.
+METADATA_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "filename": {"type": "string"},
+        "subject": {"type": "string"},
+        "summary": {"type": "string"},
+        "date": {"type": "string"},
+        "sender": {"type": "string"},
+        "recipient": {"type": "string"},
+        "document_type": {"type": "string"},
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "full_text": {"type": "string"},
+    },
+    "required": [
+        "filename", "subject", "summary", "date", "sender",
+        "recipient", "document_type", "tags", "full_text",
+    ],
+}
 
 
 class VisionAnalyzer:
@@ -24,6 +47,8 @@ class VisionAnalyzer:
         self.port = port or settings.ollama_port
         self.model = model or settings.ollama_model
         self.timeout = timeout or settings.ollama_timeout
+        self.num_ctx = settings.ollama_num_ctx
+        self.num_predict = settings.ollama_num_predict
         self.base_url = f"http://{self.host}:{self.port}"
     
     def test_connection(self) -> bool:
@@ -70,9 +95,6 @@ class VisionAnalyzer:
             logger.warning(f"No page images for {file_path}")
             return None
         
-        # Determine zoom level based on retry attempt
-        zoom = 2.5 if retry_attempt < 3 else 3.5  # Higher quality on final retry
-        
         # Build prompt
         prompt = self._build_prompt(file_path)
         
@@ -84,12 +106,13 @@ class VisionAnalyzer:
             "model": self.model,
             "prompt": prompt,
             "stream": False,
+            "format": METADATA_SCHEMA,
             "images": [base64.b64encode(img).decode('utf-8') for img in page_images],
             "options": {
                 "temperature": temperature,
                 "top_p": 0.9,
-                "num_predict": 4096,
-                "num_ctx": 8192,
+                "num_predict": self.num_predict,
+                "num_ctx": self.num_ctx,
                 "num_gpu": 999
             }
         }
@@ -137,8 +160,8 @@ class VisionAnalyzer:
     
     def _build_prompt(self, file_path: str) -> str:
         """Build the analysis prompt."""
-        import os
         filename = os.path.basename(file_path)
+        filename_json = json.dumps(filename, ensure_ascii=False)
         
         return f"""Analyze this PDF document and extract metadata in JSON format. 
 
@@ -148,7 +171,7 @@ CRITICAL: Respond with ONLY a valid JSON object. Do not include any explanations
 
 Required JSON structure:
 {{
-  "filename": "{filename}",
+  "filename": {filename_json},
   "subject": "document title or main topic (in Dutch or English)",
   "summary": "brief 2-3 sentence summary of the content",
   "date": "document date in YYYY-MM-DD format if visible, otherwise empty string",

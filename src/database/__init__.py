@@ -8,24 +8,56 @@ Features:
 - Proper indexing
 """
 
-import sqlite3
 import json
 import logging
-from contextlib import contextmanager
-from typing import Dict, List, Optional, Any, Set
-from datetime import datetime
-from contextlib import contextmanager
+import os
+import sqlite3
 import threading
+from contextlib import contextmanager
+from typing import Any, Dict, List, Optional, Set
 
 logger = logging.getLogger(__name__)
+
+# Bump when the FTS triggers / index layout changes so existing databases
+# rebuild their search index exactly once on startup.
+SCHEMA_VERSION = 1
+
+# Columns mirrored into the external-content FTS5 table.
+_FTS_COLUMNS = (
+    "file_hash", "filename", "subject", "summary", "sender",
+    "recipient", "document_type", "tags", "full_text",
+)
+
+_FTS_TRIGGERS = {
+    "pdf_search_insert": f"""
+        CREATE TRIGGER pdf_search_insert AFTER INSERT ON pdf_metadata
+        BEGIN
+            INSERT INTO pdf_search(rowid, {", ".join(_FTS_COLUMNS)})
+            VALUES (NEW.rowid, {", ".join(f"NEW.{c}" for c in _FTS_COLUMNS)});
+        END
+    """,
+    "pdf_search_delete": f"""
+        CREATE TRIGGER pdf_search_delete AFTER DELETE ON pdf_metadata
+        BEGIN
+            INSERT INTO pdf_search(pdf_search, rowid, {", ".join(_FTS_COLUMNS)})
+            VALUES ('delete', OLD.rowid, {", ".join(f"OLD.{c}" for c in _FTS_COLUMNS)});
+        END
+    """,
+    "pdf_search_update": f"""
+        CREATE TRIGGER pdf_search_update AFTER UPDATE ON pdf_metadata
+        BEGIN
+            INSERT INTO pdf_search(pdf_search, rowid, {", ".join(_FTS_COLUMNS)})
+            VALUES ('delete', OLD.rowid, {", ".join(f"OLD.{c}" for c in _FTS_COLUMNS)});
+            INSERT INTO pdf_search(rowid, {", ".join(_FTS_COLUMNS)})
+            VALUES (NEW.rowid, {", ".join(f"NEW.{c}" for c in _FTS_COLUMNS)});
+        END
+    """,
+}
 
 
 class DatabaseManager:
     """Manages SQLite database operations for PDF metadata storage."""
-    
-    _pool_lock = threading.Lock()
-    _connection_pool: Dict[int, sqlite3.Connection] = {}
-    
+
     def __init__(self, db_path: str = "pdfscanner.db"):
         self.db_path = db_path
         self._local = threading.local()
@@ -67,17 +99,30 @@ class DatabaseManager:
             logger.warning(f"Could not enable WAL mode: {e}")
     
     def _migrate_schema(self):
-        """Add missing columns to existing tables."""
+        """Bring existing databases up to the current schema version."""
         try:
             conn = self._get_connection()
             cursor = conn.execute("PRAGMA table_info(pdf_metadata)")
             columns = {row[1] for row in cursor.fetchall()}
-            
+
             if 'full_text' not in columns:
                 logger.info("Adding missing 'full_text' column to pdf_metadata")
                 conn.execute("ALTER TABLE pdf_metadata ADD COLUMN full_text TEXT")
                 conn.commit()
                 logger.info("Migration complete - full_text column added")
+
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version < SCHEMA_VERSION:
+                logger.info(f"Migrating search schema {version} -> {SCHEMA_VERSION}")
+                with self._transaction() as txn:
+                    for name, sql in _FTS_TRIGGERS.items():
+                        txn.execute(f"DROP TRIGGER IF EXISTS {name}")
+                        txn.execute(sql)
+                    # The old delete/update triggers wrote bad rows into the
+                    # external-content index; rebuild it from pdf_metadata.
+                    txn.execute("INSERT INTO pdf_search(pdf_search) VALUES('rebuild')")
+                    txn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                logger.info("FTS5 index rebuilt and triggers updated")
         except Exception as e:
             logger.warning(f"Migration error: {e}")
     
@@ -123,30 +168,11 @@ class DatabaseManager:
                 )
             ''')
             
-            # Triggers to keep FTS in sync
-            conn.execute('''
-                CREATE TRIGGER IF NOT EXISTS pdf_search_insert AFTER INSERT ON pdf_metadata
-                BEGIN
-                    INSERT INTO pdf_search(rowid, file_hash, filename, subject, summary, sender, recipient, document_type, tags, full_text)
-                    VALUES (NEW.rowid, NEW.file_hash, NEW.filename, NEW.subject, NEW.summary, NEW.sender, NEW.recipient, NEW.document_type, NEW.tags, NEW.full_text);
-                END
-            ''')
-            
-            conn.execute('''
-                CREATE TRIGGER IF NOT EXISTS pdf_search_delete AFTER DELETE ON pdf_metadata
-                BEGIN
-                    DELETE FROM pdf_search WHERE rowid = OLD.rowid;
-                END
-            ''')
-            
-            conn.execute('''
-                CREATE TRIGGER IF NOT EXISTS pdf_search_update AFTER UPDATE ON pdf_metadata
-                BEGIN
-                    DELETE FROM pdf_search WHERE rowid = OLD.rowid;
-                    INSERT INTO pdf_search(rowid, file_hash, filename, subject, summary, sender, recipient, document_type, tags, full_text)
-                    VALUES (NEW.rowid, NEW.file_hash, NEW.filename, NEW.subject, NEW.summary, NEW.sender, NEW.recipient, NEW.document_type, NEW.tags, NEW.full_text);
-                END
-            ''')
+            # Triggers to keep the external-content FTS5 table in sync.
+            # Deletes must use the FTS5 'delete' command with the OLD column
+            # values - plain DELETE FROM or missing values corrupts the index.
+            for sql in _FTS_TRIGGERS.values():
+                conn.execute(sql.replace("CREATE TRIGGER ", "CREATE TRIGGER IF NOT EXISTS ", 1))
             
             # Indexing status table
             conn.execute('''
@@ -184,55 +210,51 @@ class DatabaseManager:
             conn.execute('CREATE INDEX IF NOT EXISTS idx_sender ON pdf_metadata(sender)')
             # Index for last_updated sorting
             conn.execute('CREATE INDEX IF NOT EXISTS idx_last_updated ON pdf_metadata(last_updated DESC)')
-        
-        # Rebuild FTS5 index if it's empty but pdf_metadata has data
-        self._rebuild_fts_if_needed()
-    
-    def _rebuild_fts_if_needed(self):
-        """Rebuild FTS5 index if it's out of sync with main table."""
+
+    def ping(self) -> bool:
+        """Lightweight connectivity check for health probes."""
         try:
-            conn = self._get_connection()
-            
-            # Check if FTS5 can actually search (not just count rows)
-            # FTS5 can have rows that aren't properly indexed
-            cursor = conn.execute("SELECT COUNT(*) FROM pdf_metadata")
-            main_count = cursor.fetchone()[0]
-            
-            if main_count == 0:
-                return  # No data to index
-            
-            # Try a simple search - if it returns 0 for common terms, rebuild
-            # Check for common document types in the database
-            cursor = conn.execute("SELECT DISTINCT document_type FROM pdf_metadata WHERE document_type IS NOT NULL AND document_type != '' LIMIT 1")
-            sample_type = cursor.fetchone()
-            
-            if sample_type:
-                # Try to find this document type in FTS5
-                cursor = conn.execute("SELECT file_hash FROM pdf_search WHERE pdf_search MATCH ? LIMIT 1", (sample_type[0],))
-                if not cursor.fetchone():
-                    logger.info(f"FTS5 index appears corrupt, rebuilding for {main_count} documents...")
-                    with self._transaction() as txn:
-                        txn.execute("INSERT INTO pdf_search(pdf_search) VALUES('rebuild')")
-                    logger.info("FTS5 index rebuilt successfully")
+            self._get_connection().execute("SELECT 1").fetchone()
+            return True
         except Exception as e:
-            logger.warning(f"Could not rebuild FTS5 index: {e}")
-    
+            logger.error(f"Database ping failed: {e}")
+            return False
+
     def store_metadata(self, metadata: Dict[str, Any]) -> bool:
         """
-        Store PDF metadata in database.
-        
+        Insert or update PDF metadata in database.
+
+        Uses ON CONFLICT ... DO UPDATE rather than INSERT OR REPLACE so the
+        FTS UPDATE trigger fires and the old index row is removed cleanly
+        (REPLACE deletes the row without firing the DELETE trigger).
+
         Args:
             metadata: Dictionary with PDF metadata
-            
+
         Returns:
             True if stored successfully, False otherwise
         """
         try:
             with self._transaction() as conn:
                 conn.execute('''
-                    INSERT OR REPLACE INTO pdf_metadata
+                    INSERT INTO pdf_metadata
                     (file_hash, filename, subject, summary, date, sender, recipient, document_type, tags, full_text, error, file_path, file_size, mtime)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(file_hash) DO UPDATE SET
+                        filename = excluded.filename,
+                        subject = excluded.subject,
+                        summary = excluded.summary,
+                        date = excluded.date,
+                        sender = excluded.sender,
+                        recipient = excluded.recipient,
+                        document_type = excluded.document_type,
+                        tags = excluded.tags,
+                        full_text = excluded.full_text,
+                        error = excluded.error,
+                        file_path = excluded.file_path,
+                        file_size = excluded.file_size,
+                        mtime = excluded.mtime,
+                        last_updated = CURRENT_TIMESTAMP
                 ''', (
                     metadata.get('file_hash'),
                     metadata.get('filename'),
@@ -317,6 +339,22 @@ class DatabaseManager:
             logger.error(f"Error retrieving metadata: {e}")
         return None
     
+    @staticmethod
+    def _build_fts_query(query: str) -> str:
+        """Turn user input into a safe FTS5 prefix query.
+
+        Each whitespace-separated term is wrapped as a quoted prefix phrase;
+        embedded double quotes are doubled, and terms that are only quotes
+        or punctuation are dropped. An empty result means "no text query".
+        """
+        terms = []
+        for raw in (query or "").split():
+            cleaned = "".join(ch for ch in raw if ch.isalnum() or ch in "-_.")
+            if not cleaned:
+                continue
+            terms.append('"' + cleaned.replace('"', '""') + '"*')
+        return " ".join(terms)
+
     def search_metadata(self, query: str, limit: int = 50, offset: int = 0,
                        document_type: Optional[str] = None,
                        sender: Optional[str] = None,
@@ -344,8 +382,10 @@ class DatabaseManager:
         try:
             conn = self._get_connection()
             
-            # If no search query, use direct query on pdf_metadata (no FTS5 needed)
-            if not query.strip():
+            search_terms = self._build_fts_query(query)
+
+            # If no usable search query, use direct query on pdf_metadata (no FTS5 needed)
+            if not search_terms:
                 # Build WHERE clause for filters
                 conditions = []
                 params = []
@@ -422,9 +462,6 @@ class DatabaseManager:
                 JOIN pdf_search ON pm.rowid = pdf_search.rowid
                 WHERE pdf_search MATCH ?
             '''
-            
-            # Prepare search terms for FTS5
-            search_terms = ' '.join(f'"{term}"*' for term in query.split() if term.strip())
             
             params = [search_terms]
             
@@ -592,6 +629,54 @@ class DatabaseManager:
             logger.error(f"Error deleting metadata: {e}")
             return False
     
+    def delete_metadata_by_path(self, file_path: str) -> bool:
+        """Delete the metadata entry whose indexed file lives at file_path."""
+        try:
+            with self._transaction() as conn:
+                cursor = conn.execute('DELETE FROM pdf_metadata WHERE file_path = ?', (file_path,))
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error deleting metadata for {file_path}: {e}")
+            return False
+
+    def delete_missing_files(self, existing_paths: Set[str], root: Optional[str] = None) -> int:
+        """Delete rows whose file_path is no longer present in existing_paths.
+
+        Args:
+            existing_paths: Paths currently found on disk.
+            root: Optional vault directory; when given, only paths under it are
+                  pruned so entries from a different mount are left alone.
+
+        Returns:
+            Number of removed entries.
+        """
+        prefix = None
+        if root:
+            normalized = os.path.normpath(root).rstrip(os.sep) + os.sep
+            variants = {normalized, normalized.replace(os.sep, "/")}
+            if os.sep != "/":
+                variants.add(normalized.replace("\\", "/"))
+            prefix = tuple(variants)
+
+        try:
+            with self._transaction() as conn:
+                rows = conn.execute(
+                    'SELECT file_hash, file_path FROM pdf_metadata WHERE file_path IS NOT NULL'
+                ).fetchall()
+                deleted = 0
+                for row in rows:
+                    path = row['file_path']
+                    if path in existing_paths:
+                        continue
+                    if prefix is not None and not path.startswith(prefix):
+                        continue
+                    conn.execute('DELETE FROM pdf_metadata WHERE file_hash = ?', (row['file_hash'],))
+                    deleted += 1
+                return deleted
+        except Exception as e:
+            logger.error(f"Error pruning missing files: {e}")
+            return 0
+
     def delete_all_metadata(self) -> bool:
         """
         Delete all metadata entries from the database.

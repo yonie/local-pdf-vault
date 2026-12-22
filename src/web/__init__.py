@@ -2,12 +2,11 @@
 Flask application factory and utilities.
 """
 
-import os
 import logging
 from functools import wraps
 from typing import Callable
 
-from flask import Flask, jsonify, request, Response
+from flask import Flask, jsonify, request
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_caching import Cache
@@ -105,33 +104,20 @@ def create_app(config_override: dict = None) -> Flask:
     
     # Validation decorator
     app.validate_request = validate_request
-    
+
+    @app.route('/healthz')
+    def healthz():
+        if db.ping():
+            return jsonify({'status': 'ok'}), 200
+        return jsonify({'status': 'error'}), 503
+
     logger.info(f"Application initialized, vault path: {settings.scan_directory}")
 
     # Auto-start file watcher for automatic reindexing
     if settings.watch_enabled:
-        from ..services import start_watcher, PDFScanner
+        from ..services import make_change_handler, start_watcher
 
-        def on_file_changed(path: str, event_type: str):
-            logger.info(f"File {event_type}: {path}")
-            if event_type in ('created', 'modified'):
-                scanner = PDFScanner(db_manager=db)
-                if scanner.test_ollama_connection():
-                    file_hash = scanner.generate_file_hash(path)
-                    if file_hash:
-                        existing = db.get_metadata(file_hash)
-                        if existing and existing.get('file_path') != path:
-                            db.update_file_path(file_hash, path)
-                            logger.info(f"Auto-dedup: {os.path.basename(path)} already indexed, updated path")
-                            return
-                    result = scanner.process_pdf(path)
-                    if result.get('error') is None:
-                        db.store_metadata(result)
-                        logger.info(f"Auto-indexed: {os.path.basename(path)}")
-                    else:
-                        logger.error(f"Auto-index failed for {path}: {result.get('error')}")
-
-        if start_watcher(settings.scan_directory, on_file_changed):
+        if start_watcher(settings.scan_directory, make_change_handler(db)):
             logger.info(f"File watcher started on {settings.scan_directory}")
         else:
             logger.warning("Failed to start file watcher")

@@ -2,14 +2,22 @@
 Admin routes for indexing and system management.
 """
 
-import os
-import threading
 import logging
+import os
+import re
+import threading
+
 from flask import Blueprint, jsonify, request
 
 from .. import get_db
 from ...config import settings
-from ...services import PDFScanner, start_watcher, stop_watcher, get_watcher
+from ...services import (
+    PDFScanner,
+    get_watcher,
+    make_change_handler,
+    start_watcher,
+    stop_watcher,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +124,10 @@ def run_indexing(directory: str, force_reindex: bool = False):
                 db.store_metadata(result)
                 processed += 1
             else:
+                # Record failures so they show up in error stats and are
+                # skipped (by size/mtime) until changed or force-reindexed.
+                if result.get('file_hash'):
+                    db.store_metadata(result)
                 errors += 1
             
             # Update progress - processed shows successfully stored files, not loop index
@@ -125,7 +137,11 @@ def run_indexing(directory: str, force_reindex: bool = False):
                 'errors': errors
             })
         
-        logger.info(f"Indexing complete: {processed} new, {skipped} skipped, {deduped} deduped, {errors} errors")
+        # Scan completed without a stop request: drop entries whose files
+        # vanished from the vault.
+        existing_paths = {path for path, _size, _mtime in pdf_entries}
+        removed = db.delete_missing_files(existing_paths, root=directory)
+        logger.info(f"Indexing complete: {processed} new, {skipped} skipped, {deduped} deduped, {errors} errors, {removed} removed")
         
     except Exception as e:
         logger.error(f"Indexing error: {e}")
@@ -143,7 +159,8 @@ def reindex_single(filename: str):
         
         if scanner.test_ollama_connection():
             result = scanner.process_pdf(filename)
-            db.store_metadata(result)
+            if result.get('file_hash'):
+                db.store_metadata(result)
     except Exception as e:
         logger.error(f"Reindex error: {e}")
 
@@ -203,8 +220,6 @@ def stop_indexing():
 @admin_bp.route('/reindex/<file_hash>', methods=['POST'])
 def reindex_document(file_hash):
     """Reindex a specific document."""
-    import re
-    
     if not re.match(r'^[a-fA-F0-9]{64}$', file_hash):
         return jsonify({'success': False, 'error': 'Invalid hash format'}), 400
     
@@ -234,27 +249,7 @@ def start_file_watcher():
         return jsonify({'success': False, 'error': 'File watching is disabled in config'}), 400
     
     db = get_db()
-    
-    def on_file_changed(path: str, event_type: str):
-        logger.info(f"File {event_type}: {path}")
-        if event_type in ('created', 'modified'):
-            scanner = PDFScanner(db_manager=db)
-            file_hash = scanner.generate_file_hash(path)
-            if file_hash:
-                existing = db.get_metadata(file_hash)
-                if existing and existing.get('file_path') != path:
-                    db.update_file_path(file_hash, path)
-                    logger.info(f"Dedup: {os.path.basename(path)} already indexed, updated path")
-                    return
-            result = scanner.process_pdf(path)
-            if result.get('error') is None:
-                db.store_metadata(result)
-        elif event_type == 'deleted':
-            # Remove from index
-            # Note: We'd need to find by path, not hash
-            pass
-    
-    success = start_watcher(settings.scan_directory, on_file_changed)
+    success = start_watcher(settings.scan_directory, make_change_handler(db))
     
     if success:
         return jsonify({'success': True, 'message': 'File watcher started'})

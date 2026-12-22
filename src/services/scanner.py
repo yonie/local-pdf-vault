@@ -7,10 +7,8 @@ Handles directory scanning, PDF processing, and metadata extraction.
 import hashlib
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
-from pathlib import Path
-from typing import Dict, List, Optional, Any, Callable, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..config import settings
 from ..database import DatabaseManager
@@ -149,23 +147,23 @@ class PDFScanner:
             List of page images as bytes
         """
         try:
-            import fitz  # PyMuPDF
+            import pymupdf
             
-            doc = fitz.open(file_path)
+            doc = pymupdf.open(file_path)
             images = []
             
             for page_num in pages:
                 if page_num >= doc.page_count:
                     continue
                 page = doc.load_page(page_num)
-                pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom))
                 images.append(pix.tobytes("png"))
             
             doc.close()
             return images
             
         except ImportError:
-            self.logger.error("PyMuPDF (fitz) not found. Install with: pip install pymupdf")
+            self.logger.error("PyMuPDF (pymupdf) not found. Install with: pip install pymupdf")
             return []
         except Exception as e:
             self.logger.error(f"Error extracting pages from {file_path}: {e}")
@@ -207,7 +205,7 @@ class PDFScanner:
         Returns:
             Dictionary with extracted metadata
         """
-        import fitz  # PyMuPDF
+        import pymupdf
         
         self.logger.info(f"Processing: {file_path}")
         
@@ -227,6 +225,7 @@ class PDFScanner:
             "recipient": "",
             "document_type": "",
             "tags": [],
+            "full_text": "",
             "error": None
         }
         
@@ -238,7 +237,7 @@ class PDFScanner:
                 return result
             
             # Open PDF to get page count
-            doc = fitz.open(file_path)
+            doc = pymupdf.open(file_path)
             total_pages = doc.page_count
             doc.close()
             
@@ -272,7 +271,8 @@ class PDFScanner:
                         "sender": metadata.get("sender", ""),
                         "recipient": metadata.get("recipient", ""),
                         "document_type": metadata.get("document_type", ""),
-                        "tags": metadata.get("tags", [])
+                        "tags": metadata.get("tags", []),
+                        "full_text": metadata.get("full_text", "")
                     })
                     self.logger.info(f"Successfully processed: {file_path}")
                     return result
@@ -289,83 +289,3 @@ class PDFScanner:
             self.logger.error(f"Error processing {file_path}: {e}")
         
         return result
-    
-    def scan_and_process(self, directory: str, force_reindex: bool = False,
-                        status_callback: Optional[Callable] = None) -> Dict[str, int]:
-        """
-        Scan directory and process all PDF files.
-        
-        Args:
-            directory: Directory to scan
-            force_reindex: Force reindex even if file hasn't changed
-            status_callback: Optional callback for status updates
-            
-        Returns:
-            Dictionary with processing statistics
-        """
-        import time
-        
-        stats = {
-            'processed': 0,
-            'skipped': 0,
-            'errors': 0,
-            'total': 0
-        }
-        
-        # Test Ollama connection
-        if not self.test_ollama_connection():
-            self.logger.error("Cannot proceed without Ollama connection")
-            return stats
-        
-        # Scan for PDF files
-        pdf_entries = self.scan_directory(directory)
-        stats['total'] = len(pdf_entries)
-        
-        if not pdf_entries:
-            self.logger.warning(f"No PDF files found in {directory}")
-            return stats
-        
-        # Load file cache for smart skipping
-        file_cache = self.db.get_file_cache()
-        
-        self.logger.info(f"Found {stats['total']} PDF files to check")
-        
-        for idx, (pdf_path, f_size, f_mtime) in enumerate(pdf_entries, 1):
-            # Check for stop request
-            status = self.db.get_indexing_status()
-            if status.get('stop_requested'):
-                self.logger.info("Stop requested, halting indexing")
-                break
-            
-            # Update status
-            if status_callback:
-                status_callback({
-                    'current_file': f"Checking: {os.path.basename(pdf_path)}",
-                    'processed': idx - 1
-                })
-            
-            # Smart skip check - avoid re-processing unchanged files
-            cached = file_cache.get(pdf_path)
-            if not force_reindex and cached:
-                if cached['size'] == f_size and abs(cached['mtime'] - f_mtime) < 0.01:
-                    stats['skipped'] += 1
-                    continue
-            
-            # Process the PDF
-            self.logger.info(f"Processing [{idx}/{stats['total']}]: {os.path.basename(pdf_path)}")
-            
-            if status_callback:
-                status_callback({
-                    'current_file': f"Analyzing: {os.path.basename(pdf_path)}"
-                })
-            
-            result = self.process_pdf(pdf_path)
-            
-            if result.get('error') is None:
-                self.db.store_metadata(result)
-                stats['processed'] += 1
-            else:
-                stats['errors'] += 1
-        
-        self.logger.info(f"Processing complete: {stats}")
-        return stats

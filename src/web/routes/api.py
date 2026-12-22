@@ -2,26 +2,20 @@
 API routes for LocalPDFVault.
 """
 
+import logging
 import os
 import re
-import threading
-import logging
-from flask import Blueprint, jsonify, request, Response
+
+from flask import Blueprint, Response, jsonify, request, send_file
 from pydantic import ValidationError
 
-from .. import get_db, get_cache, cached
+from .. import cached, get_db
 from ...config import settings
-from ...models import SearchQuery, IndexRequest, PaginatedResponse
-from ...services import PDFScanner, start_watcher, stop_watcher, get_watcher
+from ...models import SearchQuery
 
 logger = logging.getLogger(__name__)
 
 api_bp = Blueprint('api', __name__)
-
-# Thread lock for indexing operations
-indexing_lock = threading.Lock()
-indexing_thread: threading.Thread = None
-scanner: PDFScanner = None
 
 
 # ============= Search & Document Routes =============
@@ -104,14 +98,19 @@ def serve_pdf(file_hash):
     if not file_path:
         return jsonify({'error': 'File path not found in metadata'}), 404
     
-    # Security: Validate path is within vault directory
+    # Security: Validate path is within vault directory (commonpath, not a
+    # bare prefix check, so /data/pdfs-other cannot masquerade as /data/pdfs)
     try:
         real_path = os.path.realpath(file_path)
         vault_path = settings.vault_realpath
-        
-        if not real_path.startswith(vault_path):
+        within_vault = os.path.commonpath([real_path, vault_path]) == vault_path
+        if not within_vault:
             logger.warning(f"Path traversal attempt blocked: {file_path}")
             return jsonify({'error': 'Access denied'}), 403
+    except ValueError:
+        # Different drives / mixed relative paths
+        logger.warning(f"Path traversal attempt blocked: {file_path}")
+        return jsonify({'error': 'Access denied'}), 403
     except Exception as e:
         logger.error(f"Path validation error: {e}")
         return jsonify({'error': 'Invalid file path'}), 500
@@ -120,13 +119,13 @@ def serve_pdf(file_hash):
         return jsonify({'error': 'File not found on disk'}), 404
     
     try:
-        with open(real_path, 'rb') as f:
-            pdf_data = f.read()
-        
-        response = Response(pdf_data, mimetype='application/pdf')
-        response.headers['Content-Disposition'] = 'inline'
-        response.headers['Content-Type'] = 'application/pdf'
-        return response
+        return send_file(
+            real_path,
+            mimetype='application/pdf',
+            as_attachment=False,
+            conditional=True,
+            download_name=metadata.get('filename') or os.path.basename(real_path),
+        )
     except Exception as e:
         logger.error(f"Error serving PDF: {e}")
         return jsonify({'error': 'Failed to read file'}), 500
@@ -182,7 +181,10 @@ def get_document_types():
 def get_senders():
     """Get list of all senders for autocomplete."""
     db = get_db()
-    limit = int(request.args.get('limit', 100))
+    try:
+        limit = int(request.args.get('limit', 100))
+    except ValueError:
+        return jsonify({'error': 'Invalid parameters'}), 400
     return jsonify({'senders': db.get_senders(limit=limit)})
 
 
@@ -242,8 +244,6 @@ def ollama_status():
 @api_bp.route('/export')
 def export_documents():
     """Export documents as JSON or CSV."""
-    import json as json_module
-    
     db = get_db()
     format_type = request.args.get('format', 'json').lower()
     

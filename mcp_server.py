@@ -84,6 +84,10 @@ async def list_tools() -> list[Tool]:
                     "file_hash": {
                         "type": "string",
                         "description": "The SHA-256 hash of the document"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "Character offset into the extracted text (default: 0)"
                     }
                 },
                 "required": ["file_hash"]
@@ -219,9 +223,12 @@ async def handle_get_document(arguments: dict) -> list[TextContent]:
         response_text += f"\n**Summary:**\n{doc['summary']}\n"
     
     if doc.get("full_text"):
-        text = doc["full_text"]
-        if len(text) > 5000:
-            text = text[:5000] + "\n\n... (text truncated, use file_hash to access full document)"
+        full_text = doc["full_text"]
+        offset = max(0, int(arguments.get("offset", 0) or 0))
+        end = offset + 5000
+        text = full_text[offset:end]
+        if len(full_text) > end:
+            text += f"\n\n... (text truncated at {end} of {len(full_text)} chars; pass offset={end} to read more)"
         response_text += f"\n**Extracted Text:**\n{text}\n"
     
     return [TextContent(type="text", text=response_text)]

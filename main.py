@@ -35,11 +35,12 @@ def main():
     logger.info(f"Ollama URL: {settings.ollama_url}")
     logger.info(f"Model: {settings.ollama_model}")
     
-    app.run(
-        host=settings.web_host,
-        port=settings.web_port,
-        debug=settings.debug
-    )
+    if settings.debug:
+        # Flask dev server only when explicitly debugging
+        app.run(host=settings.web_host, port=settings.web_port, debug=True)
+    else:
+        from waitress import serve
+        serve(app, host=settings.web_host, port=settings.web_port, threads=8)
 
 
 if __name__ == '__main__':
