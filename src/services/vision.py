@@ -80,12 +80,39 @@ not shown, use the end of the period it covers or the day it takes effect. If on
 use its first day. Never use a birth date. Empty string if there is no date at all.
 - sender: the person or organisation it comes from, or an empty string.
 - recipient: the person or organisation it is addressed to, or an empty string.
-- document_type: the best match from the list, judged by the content and not by the file name. \
-Wage slips are payslip; tax assessments and government allowances are tax document; yearly \
-overviews of income, costs or a policy are annual statement; use other only if nothing fits.
+- document_type: the closest match, judged by the content and not by the file name. One of: \
+{types}. A passport is an identity document, a government allowance a tax document, an application \
+a form. Choose other only when none of the types comes close.
 - tags: 5 to 10 short search keywords in the language of the document.
 
 Only state what the document shows. Leave out anything you are unsure about."""
+
+
+# Glimmer models cannot be told not to think: Ollama turns think=false into its
+# lowest thinking level. Starting the answer for the model, as a message to the
+# user, skips it. Reading pages gets a third faster and no less accurate, and the
+# model cannot get stuck in its thoughts. This is what Ollama's own renderer
+# makes of a prompt with one image, plus that start.
+DIRECT_RENDERER = "glimmer-1.5"
+DIRECT_PROMPT = """<|begin_of_text|><|start|>system<|message|>You are an open source large language \
+model trained by Meta Superintelligence Labs
+
+Knowledge cutoff: 2026-02-28.
+
+Current date: {today}.
+
+Reasoning strength: 8.
+
+Use the appropriate recipient for each message:
+
+- "self": private reasoning and tool planning.
+- "commentary": user-visible intermediate updates while the assistant will continue working, \
+including messages sent to the user before or between tool calls.
+- "user": messages that end the assistant turn, such as a completed response or clarification \
+question that waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+# Valid recipients: "self", "commentary", "user".<|eot|><|start|>user<|message|>[img-0] {prompt}\
+<|eot|><|start|>assistant to=user<|message|>"""
 
 
 class OllamaUnavailable(Exception):
@@ -114,11 +141,11 @@ class VisionAnalyzer:
     SUMMARY_TOKENS = 2048
     # Only used after a runaway answer: it breaks loops but costs some accuracy.
     LOOP_PENALTY = 1.15
-    LOOP_CHARS = 600
 
     def __init__(self):
         self.base_url = settings.ollama_url
         self.model = settings.ollama_model
+        self.can_answer_directly = False  # until check() knows the model
 
     def check(self) -> None:
         """Raise OllamaUnavailable unless the server is up and has the model."""
@@ -130,10 +157,16 @@ class VisionAnalyzer:
             raise OllamaUnavailable(f"Ollama not reachable at {self.base_url}") from e
         if self.model not in names and f"{self.model}:latest" not in names:
             raise OllamaUnavailable(f"Model {self.model} is not installed in Ollama")
+        try:
+            response = requests.post(f"{self.base_url}/api/show", json={"model": self.model}, timeout=10)
+            response.raise_for_status()
+            self.can_answer_directly = response.json().get("renderer") == DIRECT_RENDERER
+        except (requests.RequestException, ValueError) as e:
+            raise OllamaUnavailable(f"Ollama gives no details of model {self.model}") from e
 
     def _generate(self, prompt: str, images: list[bytes], num_predict: int, temperature: float,
                   schema: dict | None = None, penalty: float | None = None,
-                  cancelled: Callable[[], bool] = _never) -> tuple[str, bool]:
+                  direct: bool = False, cancelled: Callable[[], bool] = _never) -> tuple[str, bool]:
         """One streamed model call. Returns (answer, complete)."""
         payload = {
             "model": self.model,
@@ -149,6 +182,8 @@ class VisionAnalyzer:
                 "num_ctx": settings.ollama_num_ctx,
             },
         }
+        if direct:
+            payload.update(raw=True, prompt=DIRECT_PROMPT.format(today=date.today(), prompt=prompt))
         if schema:
             payload["format"] = schema
         if penalty:
@@ -185,8 +220,8 @@ class VisionAnalyzer:
                     parts.append(chunk.get("response") or "")
                     # This model sometimes thinks although told not to, and can get
                     # stuck there: nothing comes out until the budget is gone.
-                    tail = (tail + (chunk.get("thinking") or "") + parts[-1])[-self.LOOP_CHARS:]
-                    if len(tail) == self.LOOP_CHARS and is_loop(tail):
+                    tail = (tail + (chunk.get("thinking") or "") + parts[-1])[-1500:]
+                    if is_loop(tail):
                         return "".join(parts).strip(), False
                     if chunk.get("done"):
                         log_timing(chunk, time.monotonic() - started)
@@ -207,6 +242,7 @@ class VisionAnalyzer:
             try:
                 text, complete = self._generate(prompt, [image], self.PAGE_TOKENS,
                                                 0.1 + 0.2 * attempt, penalty=penalty,
+                                                direct=self.can_answer_directly,
                                                 cancelled=cancelled)
             except AnalysisError as e:
                 problem, unreadable = str(e), False
@@ -229,14 +265,15 @@ class VisionAnalyzer:
     def summarise(self, filename: str, text: str, images: list[bytes], pages: str,
                   cancelled: Callable[[], bool] = _never) -> dict[str, Any]:
         """Catalogue a whole document from its transcription and key pages."""
-        prompt = SUMMARY_PROMPT.format(filename=filename, pages=pages, text=text)
+        prompt = SUMMARY_PROMPT.format(filename=filename, pages=pages, text=text,
+                                       types=", ".join(DOCUMENT_TYPES))
         problem = "no answer"
         penalty = None
         for attempt in range(self.ATTEMPTS):
             try:
                 answer, complete = self._generate(prompt, images, self.SUMMARY_TOKENS,
                                                   0.1 + 0.2 * attempt, SUMMARY_SCHEMA, penalty,
-                                                  cancelled)
+                                                  cancelled=cancelled)
                 if not complete:
                     penalty = self.LOOP_PENALTY
                     raise AnalysisError("summary was cut off")
@@ -287,8 +324,16 @@ def parse_summary(answer: str) -> dict[str, Any]:
 
 
 def is_loop(tail: str) -> bool:
-    """True when the text is one short pattern over and over."""
-    return any(tail[size:] == tail[:-size] for size in range(1, 61))
+    """True when the text ends in one pattern over and over.
+
+    Short patterns count after 600 characters; whole sentences after 1500, so
+    that a form printed twice on a page is not mistaken for a loop.
+    """
+    for length, longest in ((600, 60), (1500, 300)):
+        end = tail[-length:]
+        if len(end) == length and any(end[n:] == end[:-n] for n in range(1, longest + 1)):
+            return True
+    return False
 
 
 def drop_repeats(text: str) -> str:

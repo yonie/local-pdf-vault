@@ -66,6 +66,33 @@ def test_page_is_requested_as_plain_text_without_thinking(ollama):
     assert "format" not in ollama.calls[0]
 
 
+@pytest.mark.parametrize("renderer, direct", [("glimmer-1.5", True), ("other", False), (None, False)])
+def test_thinking_is_skipped_only_for_the_known_model(ollama, monkeypatch, renderer, direct):
+    class Json:
+        def __init__(self, data):
+            self.data = data
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.data
+    monkeypatch.setattr(vision.requests, "get", lambda *a, **k: Json({"models": [{"name": "test-model"}]}))
+    generate = vision.requests.post
+    monkeypatch.setattr(vision.requests, "post", lambda url, **k: Json({"renderer": renderer})
+                        if url.endswith("/api/show") else generate(url, **k))
+    ollama.replies = [FakeResponse("Page text"), FakeResponse(json.dumps(SUMMARY))]
+    analyzer = VisionAnalyzer()
+    analyzer.check()
+    analyzer.transcribe_page(b"png", 1, 1)
+    analyzer.summarise("a.pdf", "text", [b"png"], "1")
+    page, summary = ollama.calls
+    assert page.get("raw", False) is direct
+    assert page["prompt"].endswith("to=user<|message|>") is direct
+    assert "Transcribe page 1 of 1" in page["prompt"]
+    assert "raw" not in summary
+
+
 def test_empty_answer_is_retried(ollama):
     ollama.replies = [FakeResponse(""), FakeResponse("Page text")]
     assert VisionAnalyzer().transcribe_page(b"png", 1, 1) == "Page text"
@@ -99,6 +126,14 @@ def test_stuck_in_hidden_thinking_is_stopped_early(ollama):
     assert VisionAnalyzer().transcribe_page(b"png", 1, 1) == "Page text"
     assert stuck.closed
     assert ollama.calls[1]["options"]["repeat_penalty"] > 1
+
+
+def test_what_counts_as_a_loop():
+    sentence = "The buyer pays the full amount to the notary before the agreed date, unless agreed otherwise. "
+    assert vision.is_loop("start " + "v " * 400)
+    assert vision.is_loop("start " + sentence * 20)
+    assert not vision.is_loop(sentence * 3)
+    assert not vision.is_loop("".join(f"| row {n} | {n * 7} |\n" for n in range(200)))
 
 
 def test_normal_thinking_is_ignored(ollama):
@@ -137,6 +172,12 @@ def test_cancel_closes_the_stream(ollama):
     with pytest.raises(Cancelled):
         VisionAnalyzer().transcribe_page(b"png", 1, 1, cancelled=lambda: True)
     assert reply.closed
+
+
+def test_summary_prompt_names_every_document_type(ollama):
+    ollama.replies = [FakeResponse(json.dumps(SUMMARY))]
+    VisionAnalyzer().summarise("a.pdf", "text", [b"png"], "1")
+    assert all(name in ollama.calls[0]["prompt"] for name in vision.DOCUMENT_TYPES)
 
 
 def test_summary_retries_bad_json(ollama):

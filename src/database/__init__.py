@@ -27,7 +27,7 @@ SCHEMA_VERSION = 3
 # the summary is then made again from the stored text, which is quick. Set
 # READ_VERSION to the new INDEX_VERSION as well when the pages themselves must be
 # read again; that takes a day or more.
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 READ_VERSION = 1
 
 # A document that failed this many times is left alone until its file changes

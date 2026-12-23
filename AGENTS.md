@@ -24,6 +24,12 @@ Make problems work with this model before considering another one. What it needs
 - `think: false`. With thinking on, hidden reasoning uses up the output limit and answers come back
   empty or cut off.
 - Long text as plain text, one page per call. JSON only for the short summary.
+- No thinking while reading pages. `think: false` is only the lowest level for Glimmer models, so
+  `vision.py` starts the answer itself (`DIRECT_PROMPT`), only for the renderer it was made for. Other
+  models get a normal request. Measured on ten pages: 3.6 -> 5.6 pages a minute, equally accurate.
+  Summaries still think.
+- Name every allowed value in the prompt. Ollama's `format` only restricts the answer; the model never
+  sees the list. With four types named as examples, 288 of 970 documents ended up as `other`.
 - Help with loops. Separator lines on till receipts (`v v v v`, `- - - -`) make it repeat forever until
   Ollama aborts. The prompt asks for `---`; after a loop the retry uses a repeat penalty. Not always:
   the penalty causes small reading errors.
