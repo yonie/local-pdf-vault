@@ -706,14 +706,13 @@ async function checkIndexingStatus() {
             }
 
             const progressBarContainer = document.querySelector('.progress-bar-container');
-            const done = status.skipped + status.processed + status.errors;
             if (status.total > 0) {
                 progressBarContainer.classList.remove('indeterminate');
                 document.getElementById('progressStatus').textContent = 'Updating Index...';
                 document.getElementById('progressCount').textContent =
-                    `${done}/${status.total}` + (status.errors ? ` (${status.errors} failed)` : '');
+                    `${status.done}/${status.total}` + (status.errors ? ` (${status.errors} failed)` : '');
                 document.getElementById('progressBar').style.width =
-                    (done / status.total * 100) + '%';
+                    (status.done / status.total * 100) + '%';
             } else {
                 progressBarContainer.classList.add('indeterminate');
                 document.getElementById('progressStatus').textContent = 'Scanning Vault...';

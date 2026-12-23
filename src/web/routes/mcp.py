@@ -174,8 +174,7 @@ def get_indexing_status(arguments: dict[str, Any]) -> str:
     lines = [f"Running: {'yes' if status['is_running'] else 'no'}"]
     if status["is_running"]:
         lines += [f"Current: {status['current_file']}",
-                  f"Done: {status['processed']}, failed: {status['errors']}, "
-                  f"already up to date: {status['skipped']}, total: {status['total']}"]
+                  f"Done: {status['done']} of {status['total']}, failed: {status['errors']}"]
     if status["message"]:
         lines.append(status["message"])
     return "\n".join(lines)

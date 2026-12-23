@@ -24,6 +24,9 @@ Make problems work with this model before considering another one. What it needs
 - `think: false`. With thinking on, hidden reasoning uses up the output limit and answers come back
   empty or cut off.
 - Long text as plain text, one page per call. JSON only for the short summary.
+- Help with loops. Separator lines on till receipts (`v v v v`, `- - - -`) make it repeat forever until
+  Ollama aborts. The prompt asks for `---`; after a loop the retry uses a repeat penalty. Not always:
+  the penalty causes small reading errors.
 - One request at a time, and patience: the timeout counts silence, including the wait behind other
   users of the same Ollama server.
 
@@ -51,7 +54,9 @@ Make problems work with this model before considering another one. What it needs
 
 ## Changing things
 
-- Different prompts or page handling: raise `INDEX_VERSION`. "Update Index" then re-reads the whole
+- Different summary prompt or fields: raise `INDEX_VERSION` only. "Update Index" then makes new summaries
+  from the stored text (seconds per document).
+- Different page prompt or page handling: raise `INDEX_VERSION` and set `READ_VERSION` to it. That re-reads the whole
   vault, which takes days.
 - Different tables: raise `SCHEMA_VERSION` and extend `_migrate()`.
 - Tests: `python -m pytest`, lint: `python -m ruff check .`. Tests never reach a real model.

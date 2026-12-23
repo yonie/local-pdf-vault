@@ -27,7 +27,8 @@ DOCUMENT_TYPES = [
     "contract", "legal document", "official notice", "certificate", "identity document",
     "medical document", "letter", "form", "report", "manual", "brochure", "newsletter",
     "presentation", "ticket", "travel document", "school document", "job application",
-    "technical drawing", "book", "photo", "other",
+    "technical drawing", "book", "photo", "annual statement", "deed", "terms and conditions",
+    "meeting notes", "cv", "registry extract", "design", "other",
 ]
 
 SUMMARY_SCHEMA: dict[str, Any] = {
@@ -47,7 +48,8 @@ SUMMARY_SCHEMA: dict[str, Any] = {
 PAGE_PROMPT = """Transcribe page {page} of {total} of a document for an archive.
 
 Write out all readable text exactly as printed, in reading order and in its original language. \
-Do not translate, correct or summarise. Keep table rows on one line with | between the cells.
+Do not translate, correct or summarise. Keep table rows on one line with | between the cells. \
+Write a line of repeated characters, such as a dotted or dashed separator, as just ---
 
 Describe what the text alone does not show, in square brackets at the place where it appears: \
 logos, photos, illustrations, charts, stamps, signatures, handwriting, and advertising or \
@@ -73,10 +75,14 @@ on the whole document:
 and for, and what it is for. Include the facts someone would search for or want to know without \
 opening it: amounts, periods, deadlines, reference numbers, decisions, and what the reader has to \
 do. If layout, images or promotional content matter to the message, say so.
-- date: the date of the document itself as YYYY-MM-DD, or an empty string if there is none.
+- date: the main date of the document as YYYY-MM-DD: when it was issued, signed or sent. If that is \
+not shown, use the end of the period it covers or the day it takes effect. If only a month is known, \
+use its first day. Never use a birth date. Empty string if there is no date at all.
 - sender: the person or organisation it comes from, or an empty string.
 - recipient: the person or organisation it is addressed to, or an empty string.
-- document_type: the best match from the list.
+- document_type: the best match from the list, judged by the content and not by the file name. \
+Wage slips are payslip; tax assessments and government allowances are tax document; yearly \
+overviews of income, costs or a policy are annual statement; use other only if nothing fits.
 - tags: 5 to 10 short search keywords in the language of the document.
 
 Only state what the document shows. Leave out anything you are unsure about."""
@@ -88,6 +94,10 @@ class OllamaUnavailable(Exception):
 
 class AnalysisError(Exception):
     """The model gave no usable answer for this document."""
+
+
+class PageUnreadable(AnalysisError):
+    """The model works, but cannot make sense of this one page."""
 
 
 class Cancelled(Exception):
@@ -102,6 +112,9 @@ class VisionAnalyzer:
     ATTEMPTS = 3
     PAGE_TOKENS = 6144
     SUMMARY_TOKENS = 2048
+    # Only used after a runaway answer: it breaks loops but costs some accuracy.
+    LOOP_PENALTY = 1.15
+    LOOP_CHARS = 600
 
     def __init__(self):
         self.base_url = settings.ollama_url
@@ -119,7 +132,7 @@ class VisionAnalyzer:
             raise OllamaUnavailable(f"Model {self.model} is not installed in Ollama")
 
     def _generate(self, prompt: str, images: list[bytes], num_predict: int, temperature: float,
-                  schema: dict | None = None,
+                  schema: dict | None = None, penalty: float | None = None,
                   cancelled: Callable[[], bool] = _never) -> tuple[str, bool]:
         """One streamed model call. Returns (answer, complete)."""
         payload = {
@@ -138,6 +151,8 @@ class VisionAnalyzer:
         }
         if schema:
             payload["format"] = schema
+        if penalty:
+            payload["options"].update(repeat_penalty=penalty, repeat_last_n=256)
 
         started = time.monotonic()
         try:
@@ -154,7 +169,7 @@ class VisionAnalyzer:
                 raise OllamaUnavailable(f"Model {self.model} is not installed in Ollama")
             if response.status_code != 200:
                 raise AnalysisError(f"Ollama error {response.status_code}: {response.text[:200]}")
-            parts = []
+            parts, tail = [], ""
             try:
                 for line in response.iter_lines():
                     if cancelled():
@@ -162,9 +177,17 @@ class VisionAnalyzer:
                     if not line:
                         continue
                     chunk = json.loads(line)
+                    if "repeat limit" in (chunk.get("error") or ""):
+                        # Ollama stops a model that loops; what came before is good.
+                        return "".join(parts).strip(), False
                     if chunk.get("error"):
                         raise AnalysisError(f"Ollama error: {chunk['error']}")
-                    parts.append(chunk.get("response", ""))
+                    parts.append(chunk.get("response") or "")
+                    # This model sometimes thinks although told not to, and can get
+                    # stuck there: nothing comes out until the budget is gone.
+                    tail = (tail + (chunk.get("thinking") or "") + parts[-1])[-self.LOOP_CHARS:]
+                    if len(tail) == self.LOOP_CHARS and is_loop(tail):
+                        return "".join(parts).strip(), False
                     if chunk.get("done"):
                         log_timing(chunk, time.monotonic() - started)
                         return "".join(parts).strip(), chunk.get("done_reason") != "length"
@@ -178,34 +201,44 @@ class VisionAnalyzer:
         prompt = PAGE_PROMPT.format(page=page, total=total)
         problem = "no answer"
         partial = ""
+        penalty = None
+        unreadable = False
         for attempt in range(self.ATTEMPTS):
             try:
                 text, complete = self._generate(prompt, [image], self.PAGE_TOKENS,
-                                                0.1 + 0.2 * attempt, cancelled=cancelled)
+                                                0.1 + 0.2 * attempt, penalty=penalty,
+                                                cancelled=cancelled)
             except AnalysisError as e:
-                problem = str(e)
+                problem, unreadable = str(e), False
                 logger.warning(f"  page {page}/{total}: attempt {attempt + 1} of {self.ATTEMPTS} failed: {problem}")
                 continue
             if text and complete:
                 return text
             if text:
                 partial = max(partial, drop_repeats(text), key=len)
-            problem = "answer too long" if text else "empty answer"
+            if not complete:
+                penalty = self.LOOP_PENALTY
+            problem = "empty answer" if complete else "model got stuck repeating itself or wrote too much"
+            unreadable = True
             logger.warning(f"  page {page}/{total}: attempt {attempt + 1} of {self.ATTEMPTS} failed: {problem}")
         if partial:
             return partial + "\n[Transcription of this page is incomplete]"
-        raise AnalysisError(f"Page {page} could not be read: {problem}")
+        error = PageUnreadable if unreadable else AnalysisError
+        raise error(f"Page {page} could not be read: {problem}")
 
     def summarise(self, filename: str, text: str, images: list[bytes], pages: str,
                   cancelled: Callable[[], bool] = _never) -> dict[str, Any]:
         """Catalogue a whole document from its transcription and key pages."""
         prompt = SUMMARY_PROMPT.format(filename=filename, pages=pages, text=text)
         problem = "no answer"
+        penalty = None
         for attempt in range(self.ATTEMPTS):
             try:
                 answer, complete = self._generate(prompt, images, self.SUMMARY_TOKENS,
-                                                  0.1 + 0.2 * attempt, SUMMARY_SCHEMA, cancelled)
+                                                  0.1 + 0.2 * attempt, SUMMARY_SCHEMA, penalty,
+                                                  cancelled)
                 if not complete:
+                    penalty = self.LOOP_PENALTY
                     raise AnalysisError("summary was cut off")
                 return parse_summary(answer)
             except AnalysisError as e:
@@ -251,6 +284,11 @@ def parse_summary(answer: str) -> dict[str, Any]:
     except ValueError:
         result["date"] = ""
     return result
+
+
+def is_loop(tail: str) -> bool:
+    """True when the text is one short pattern over and over."""
+    return any(tail[size:] == tail[:-size] for size in range(1, 61))
 
 
 def drop_repeats(text: str) -> str:

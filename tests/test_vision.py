@@ -9,6 +9,7 @@ from src.services.vision import (
     AnalysisError,
     Cancelled,
     OllamaUnavailable,
+    PageUnreadable,
     VisionAnalyzer,
     drop_repeats,
     parse_summary,
@@ -20,10 +21,14 @@ SUMMARY = {"subject": "Factuur zonnepanelen", "summary": "Een factuur voor acht 
 
 
 class FakeResponse:
-    def __init__(self, text="", reason="stop", status=200, finish=True):
+    def __init__(self, text="", reason="stop", status=200, finish=True, error=None, thinking=""):
         self.status_code, self.text, self.closed = status, text, False
         chunks = [{"response": part} for part in (text[:5], text[5:])]
-        if finish:
+        if thinking:
+            chunks[:0] = [{"response": "", "thinking": part} for part in thinking]
+        if error:
+            chunks.append({"error": error})
+        elif finish:
             chunks.append({"response": "", "done": True, "done_reason": reason})
         self.lines = [json.dumps(c).encode() for c in chunks]
 
@@ -70,6 +75,41 @@ def test_cut_off_page_is_kept_and_marked(ollama):
     ollama.replies = [FakeResponse("Start " + "x " * 50, "length") for _ in range(3)]
     text = VisionAnalyzer().transcribe_page(b"png", 1, 1)
     assert text.startswith("Start x") and "incomplete" in text and len(text) < 80
+
+
+LOOP = "prediction aborted, token repeat limit reached"
+
+
+def test_loop_is_retried_with_a_penalty(ollama):
+    ollama.replies = [FakeResponse("Shop\n" + "v" * 400, error=LOOP), FakeResponse("Shop\n---\nTotal 5")]
+    assert VisionAnalyzer().transcribe_page(b"png", 1, 1) == "Shop\n---\nTotal 5"
+    assert "repeat_penalty" not in ollama.calls[0]["options"]
+    assert ollama.calls[1]["options"]["repeat_penalty"] > 1
+
+
+def test_text_before_a_stubborn_loop_is_kept(ollama):
+    ollama.replies = [FakeResponse("Shop, total 5\n" + "- " * 200, error=LOOP) for _ in range(3)]
+    text = VisionAnalyzer().transcribe_page(b"png", 1, 1)
+    assert text.startswith("Shop, total 5") and "incomplete" in text and len(text) < 90
+
+
+def test_stuck_in_hidden_thinking_is_stopped_early(ollama):
+    ollama.replies = [FakeResponse("never reached", thinking=["10k, "] * 5000), FakeResponse("Page text")]
+    stuck = ollama.replies[0]
+    assert VisionAnalyzer().transcribe_page(b"png", 1, 1) == "Page text"
+    assert stuck.closed
+    assert ollama.calls[1]["options"]["repeat_penalty"] > 1
+
+
+def test_normal_thinking_is_ignored(ollama):
+    words = [f"word{n} " for n in range(500)]
+    ollama.replies = [FakeResponse("Page text", thinking=words)]
+    assert VisionAnalyzer().transcribe_page(b"png", 1, 1) == "Page text"
+
+
+def test_other_ollama_errors_are_not_mistaken_for_a_loop(ollama):
+    ollama.replies = [FakeResponse("half", error="out of memory"), FakeResponse("whole")]
+    assert VisionAnalyzer().transcribe_page(b"png", 1, 1) == "whole"
 
 
 def test_unreadable_page_fails(ollama):
@@ -170,6 +210,35 @@ def test_skipped_pages_are_stated(make_pdf, monkeypatch):
     result = PDFScanner(FakeVision()).read(str(make_pdf("doc.pdf", pages=9)))
     assert "[Pages 5 to 8 were not read]" in result["full_text"]
     assert (result["page_count"], result["pages_read"]) == (9, 5)
+
+
+def test_one_unreadable_page_does_not_cost_the_document(make_pdf):
+    class Picky(FakeVision):
+        bad = {2}
+
+        def transcribe_page(self, image, page, total, cancelled):
+            if page in self.bad:
+                raise PageUnreadable("stuck")
+            return super().transcribe_page(image, page, total, cancelled)
+    path, kept, fake = str(make_pdf("a.pdf", pages=3)), {}, Picky()
+    result = PDFScanner(fake).read(path, keep=kept.__setitem__)
+    assert "could not be read" in result["full_text"] and set(kept) == {1, 3}
+    fake.bad = {1, 2, 3}
+    with pytest.raises(PageUnreadable):
+        PDFScanner(fake).read(path)
+
+
+def test_continues_with_the_pages_read_before(make_pdf):
+    result = PDFScanner(FakeVision()).read(str(make_pdf("a.pdf", pages=3)), known={1: "from before"})
+    assert "--- Page 1 ---\nfrom before" in result["full_text"]
+
+
+def test_new_summary_from_stored_text(make_pdf):
+    path, fake = str(make_pdf("a.pdf", pages=3)), FakeVision()
+    first = PDFScanner(fake).read(path)
+    fake.transcribe_page = None  # must not be needed
+    again = PDFScanner(fake).renew_summary(path, first["full_text"], 3)
+    assert again == first
 
 
 def test_broken_and_protected_files(vault, make_pdf):

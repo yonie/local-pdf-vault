@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from src.database import MAX_FAILURES
+from src.database import MAX_FAILURES, READ_VERSION
 from src.services import indexer as indexer_module
 from src.services.indexer import Indexer
 from src.services.scanner import ScanResult, VaultUnavailable
@@ -16,13 +16,21 @@ class FakeScanner:
 
     def __init__(self):
         self.vision, self.fail, self.read_files, self.hook = self, None, [], None
+        self.renewed, self.known = [], None
 
     def check(self):
         if isinstance(self.fail, OllamaUnavailable):
             raise self.fail
 
-    def read(self, path, cancelled, progress):
+    def renew_summary(self, path, full_text, pages_read, cancelled, progress):
+        self.renewed.append((os.path.basename(path), full_text))
+        return {"filename": os.path.basename(path), "subject": "Renewed", "summary": "s", "tags": [],
+                "full_text": full_text, "page_count": 1, "pages_read": pages_read, "error": None}
+
+    def read(self, path, cancelled, progress, known, keep):
         self.read_files.append(os.path.basename(path))
+        self.known = known
+        keep(1, "first page")
         if self.hook:
             self.hook()
         if cancelled():
@@ -216,6 +224,59 @@ def test_progress_adds_up(indexer, scanner, make_pdf):
     scanner.hook = lambda: seen.append(indexer.status())
     run(indexer)
     assert (seen[0]["skipped"], seen[0]["total"], seen[0]["processed"]) == (3, 4, 0)
+
+
+def test_retries_do_not_inflate_the_counters(indexer, scanner, make_pdf):
+    for name in "abc":
+        make_pdf(f"{name}.pdf", name)
+    scanner.fail = AnalysisError("unreadable")
+    seen = []
+    scanner.hook = lambda: seen.append(indexer.status())
+    run(indexer)
+    assert len(seen) == 9
+    assert {s["total"] for s in seen} == {3}
+    assert max(s["done"] for s in seen) == 2
+    assert indexer.status()["errors"] == 3
+
+
+def set_version(db, version):
+    db._get_connection().execute("UPDATE pdf_metadata SET index_version = ?", (version,))
+    db._get_connection().commit()
+
+
+def test_new_summary_uses_the_stored_text(indexer, scanner, make_pdf, db):
+    make_pdf("a.pdf")
+    run(indexer)
+    set_version(db, READ_VERSION)
+    run(indexer)
+    assert scanner.renewed == []  # only when the user starts an update
+    indexer.start_update()
+    run(indexer)
+    assert scanner.renewed == [("a.pdf", "body")] and len(scanner.read_files) == 1
+    doc = db.get_all_metadata()["results"][0]
+    assert (doc["subject"], db.get_stats()["outdated"]) == ("Renewed", 0)
+
+
+def test_requested_document_is_really_read_again(indexer, scanner, make_pdf, db):
+    make_pdf("a.pdf")
+    run(indexer)
+    set_version(db, READ_VERSION)
+    indexer.request(db.get_all_metadata()["results"][0]["file_hash"])
+    run(indexer)
+    assert scanner.renewed == [] and len(scanner.read_files) == 2
+
+
+def test_pages_survive_a_failure_but_not_a_success(indexer, scanner, make_pdf, db):
+    make_pdf("a.pdf")
+    scanner.fail = AnalysisError("page 2 failed")
+    indexer.step()
+    assert scanner.known == {}
+    scanner.fail = None
+    run(indexer)
+    assert scanner.known == {1: "first page"}
+    indexer.start_update(force=True)
+    run(indexer)
+    assert scanner.known == {}
 
 
 def test_background_thread(indexer, make_pdf, db, monkeypatch):

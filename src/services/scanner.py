@@ -5,6 +5,7 @@ Finds PDF files in the vault and turns one PDF into index data.
 import hashlib
 import logging
 import os
+import re
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +15,7 @@ import pymupdf
 
 from ..config import settings
 from ..database import INDEX_VERSION
-from .vision import AnalysisError, VisionAnalyzer, _never
+from .vision import AnalysisError, PageUnreadable, VisionAnalyzer, _never
 
 logger = logging.getLogger(__name__)
 pymupdf.TOOLS.mupdf_display_errors(False)
@@ -106,52 +107,86 @@ def render(page: pymupdf.Page) -> bytes:
     return page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom)).tobytes("png")
 
 
+def open_pdf(path: str) -> pymupdf.Document:
+    try:
+        doc = pymupdf.open(path, filetype="pdf")
+    except Exception as e:
+        raise AnalysisError(f"Not a readable PDF: {e}") from e
+    problem = "PDF is password protected" if doc.needs_pass else "" if doc.page_count else "PDF has no pages"
+    if problem:
+        doc.close()
+        raise AnalysisError(problem)
+    return doc
+
+
 class PDFScanner:
     def __init__(self, vision: VisionAnalyzer | None = None):
         self.vision = vision or VisionAnalyzer()
 
     def read(self, path: str, cancelled: Callable[[], bool] = _never,
-             progress: Callable[[str], None] = lambda text: None) -> dict[str, Any]:
-        """Read a PDF completely. Raises instead of returning partial results."""
-        filename = os.path.basename(path)
-        try:
-            doc = pymupdf.open(path, filetype="pdf")
-        except Exception as e:
-            raise AnalysisError(f"Not a readable PDF: {e}") from e
+             progress: Callable[[str], None] = lambda text: None,
+             known: dict[int, str] | None = None,
+             keep: Callable[[int, str], None] = lambda page, text: None) -> dict[str, Any]:
+        """Read a PDF completely. Raises instead of returning partial results.
 
-        with doc:
-            if doc.needs_pass:
-                raise AnalysisError("PDF is password protected")
+        known holds pages read in an earlier, interrupted attempt; keep is called
+        with every newly read page.
+        """
+        known = known or {}
+        with open_pdf(path) as doc:
             total = doc.page_count
-            if total == 0:
-                raise AnalysisError("PDF has no pages")
-
             numbers = select_pages(total, settings.max_pages)
             if len(numbers) < total:
                 logger.info(f"  {total} pages, reading {len(numbers)} of them (MAX_PAGES)")
-            texts, previous = [], -1
+            if resumed := sum(n + 1 in known for n in numbers):
+                logger.info(f"  continuing: {resumed} of {len(numbers)} pages were read before")
+            texts, previous, unreadable = [], -1, []
             for done, number in enumerate(numbers, 1):
                 progress(f"page {done} of {len(numbers)}")
-                started = time.monotonic()
-                try:
-                    image = render(doc[number])
-                except Exception as e:
-                    raise AnalysisError(f"Page {number + 1} cannot be rendered: {e}") from e
-                text = self.vision.transcribe_page(image, number + 1, total, cancelled)
-                logger.info(f"  page {number + 1}/{total}: {len(text)} characters "
-                            f"in {time.monotonic() - started:.0f}s")
+                text = known.get(number + 1)
+                if text is None:
+                    started = time.monotonic()
+                    try:
+                        image = render(doc[number])
+                    except Exception as e:
+                        raise AnalysisError(f"Page {number + 1} cannot be rendered: {e}") from e
+                    try:
+                        text = self.vision.transcribe_page(image, number + 1, total, cancelled)
+                    except PageUnreadable as e:
+                        # One bad page must not cost the rest of the document.
+                        unreadable.append(e)
+                        if len(unreadable) == len(numbers):
+                            raise
+                        logger.warning(f"  page {number + 1}/{total}: skipped, could not be read")
+                        text = "[This page could not be read]"
+                    else:
+                        keep(number + 1, text)
+                        logger.info(f"  page {number + 1}/{total}: {len(text)} characters "
+                                    f"in {time.monotonic() - started:.0f}s")
                 if number != previous + 1:
                     texts.append(f"[Pages {previous + 2} to {number} were not read]")
                 texts.append(f"--- Page {number + 1} ---\n{text}")
                 previous = number
 
-            progress("writing summary")
-            key_pages = dict.fromkeys([0, min(1, total - 1), total - 1])
-            images = [render(doc[n]) for n in key_pages]
+            return self._catalogue(doc, path, texts, len(numbers), cancelled, progress)
 
+    def renew_summary(self, path: str, full_text: str, pages_read: int,
+                      cancelled: Callable[[], bool] = _never,
+                      progress: Callable[[str], None] = lambda text: None) -> dict[str, Any]:
+        """Catalogue a document again from the text that was read before."""
+        texts = re.split(r"\n\n(?=--- Page \d+ ---\n|\[Pages \d+ to \d+ were not read\])", full_text)
+        with open_pdf(path) as doc:
+            return self._catalogue(doc, path, texts, pages_read, cancelled, progress)
+
+    def _catalogue(self, doc: pymupdf.Document, path: str, texts: list[str], pages_read: int,
+                   cancelled: Callable[[], bool], progress: Callable[[str], None]) -> dict[str, Any]:
+        progress("writing summary")
+        filename, total = os.path.basename(path), doc.page_count
+        key_pages = dict.fromkeys([0, min(1, total - 1), total - 1])
+        images = [render(doc[n]) for n in key_pages]
         pages = str(total)
-        if len(numbers) < total:
-            pages += f", of which {len(numbers)} were transcribed"
+        if pages_read < total:
+            pages += f", of which {pages_read} were transcribed"
         # Leave room for images and the answer; about 2.5 characters per token.
         budget = max(10_000, int((settings.ollama_num_ctx - 20_000) * 2.5))
         summary = self.vision.summarise(filename, fit_text(texts, budget), images, pages, cancelled)
@@ -161,7 +196,7 @@ class PDFScanner:
             "filename": filename,
             "full_text": "\n\n".join(texts),
             "page_count": total,
-            "pages_read": len(numbers),
+            "pages_read": pages_read,
             "index_version": INDEX_VERSION,
             "error": None,
         }

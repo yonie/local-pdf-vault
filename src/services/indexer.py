@@ -48,8 +48,9 @@ class Indexer:
         self._deferred: set[str] = set()  # work the user stopped
         self._status: dict[str, Any] = {
             "is_running": False, "current_file": "", "processed": 0, "errors": 0,
-            "skipped": 0, "total": 0, "message": "",
+            "skipped": 0, "total": 0, "done": 0, "message": "",
         }
+        self._failed: set[str] = set()  # a retry is not another failure
 
     # --------------------------------------------------------------- control
 
@@ -72,15 +73,17 @@ class Indexer:
         self.db.set_state(_UPDATE_KEY, "1")
         with self._lock:
             self._deferred.clear()
+            self._failed.clear()
             self._last_sync = None
             self.updating = True
-            self._status.update(is_running=True, processed=0, errors=0,
+            self._status.update(is_running=True, processed=0, errors=0, done=0,
                                 current_file="Discovering files...", message="")
         logger.info("Re-read of all documents requested" if force else "Update requested")
         self._wake.set()
 
     def request(self, file_hash: str) -> None:
         """Re-read one document before anything else."""
+        self.db.mark_outdated(file_hash)
         with self._lock:
             if file_hash not in self._requested:
                 self._requested.append(file_hash)
@@ -165,10 +168,11 @@ class Indexer:
         with self._lock:
             if not self._status["is_running"]:
                 self._status.update(processed=0, errors=0)
+                self._failed.clear()
             handled = self._status["processed"] + self._status["errors"]
+            done = max(0, total - remaining)
             self._status.update(is_running=True, current_file=item["name"],
-                                total=max(total, handled + remaining),
-                                skipped=max(0, total - remaining - handled))
+                                total=total, done=done, skipped=max(0, done - handled))
         self.scanner.vision.check()
         if self.status()["message"]:
             logger.info("Continuing")
@@ -201,14 +205,25 @@ class Indexer:
     def _process(self, item: dict[str, Any]) -> None:
         name, path = item["name"], item["path"]
         status = self.status()
-        position = status["skipped"] + status["processed"] + status["errors"] + 1
-        logger.info(f"[{position}/{status['total']}] Reading {path}")
+        position = status["done"] + 1
+        renew = item.get("summary_only", False)
+        logger.info(f"[{position}/{status['total']}] {'New summary for' if renew else 'Reading'} {path}")
         started = time.monotonic()
         try:
-            document = self.scanner.read(
-                path, cancelled=self._cancel.is_set,
-                progress=lambda text: self._set(current_file=f"{name} ({text})"),
-            )
+            def progress(text: str) -> None:
+                self._set(current_file=f"{name} ({text})")
+
+            file_hash = item["file_hash"]
+            if renew:
+                stored = self.db.get_metadata(file_hash) or {}
+                document = self.scanner.renew_summary(
+                    path, stored["full_text"], stored["pages_read"], cancelled=self._cancel.is_set,
+                    progress=progress)
+            else:
+                document = self.scanner.read(
+                    path, cancelled=self._cancel.is_set, progress=progress,
+                    known=self.db.get_pages(file_hash),
+                    keep=lambda page, text: self.db.keep_page(file_hash, page, text))
         except Cancelled:
             logger.info(f"Stopped while reading {name}")
             self._set(is_running=False, current_file="")
@@ -231,14 +246,19 @@ class Indexer:
                             else "(given up until the file changes or an update is started)"),
                          exc_info=not isinstance(e, AnalysisError))
             with self._lock:
-                self._status["errors"] += 1
+                self._failed.add(item["file_hash"])
+                self._status["errors"] = len(self._failed)
         else:
             self.db.store_metadata({**document, "file_hash": item["file_hash"], "file_path": path,
                                     "file_size": item["size"], "mtime": item["mtime"]})
-            logger.info(f"[{position}/{status['total']}] Indexed {name}: {document['pages_read']} pages "
-                        f"in {time.monotonic() - started:.0f}s")
+            logger.info(f"[{position}/{status['total']}] "
+                        + (f"Renewed summary of {name} " if renew else
+                           f"Indexed {name}: {document['pages_read']} pages ")
+                        + f"in {time.monotonic() - started:.0f}s")
             with self._lock:
                 self._status["processed"] += 1
+                self._failed.discard(item["file_hash"])
+                self._status["errors"] = len(self._failed)
         self._forget_request(item["file_hash"])
 
     # ------------------------------------------------------------------ sync

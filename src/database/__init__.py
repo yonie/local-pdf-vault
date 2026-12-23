@@ -22,10 +22,13 @@ logger = logging.getLogger(__name__)
 # Database layout. Bump together with a step in _migrate().
 SCHEMA_VERSION = 3
 
-# How documents are read. Rows with a lower index_version were made by an older
-# pipeline and are re-read by a manual "Update Index". Bump when prompts or page
-# handling change enough to justify reading the whole vault again.
-INDEX_VERSION = 1
+# How documents are catalogued. A manual "Update Index" renews rows with a lower
+# index_version. Bump INDEX_VERSION when the summary prompt or its fields change:
+# the summary is then made again from the stored text, which is quick. Set
+# READ_VERSION to the new INDEX_VERSION as well when the pages themselves must be
+# read again; that takes a day or more.
+INDEX_VERSION = 2
+READ_VERSION = 1
 
 # A document that failed this many times is left alone until its file changes
 # or the user starts an update.
@@ -142,6 +145,17 @@ class DatabaseManager:
                     mtime REAL
                 )
             """)
+            # Pages of documents that are not finished yet, so that a failure or a
+            # restart does not mean reading them again.
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS page_texts (
+                    file_hash TEXT NOT NULL,
+                    page INTEGER NOT NULL,
+                    read_version INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    PRIMARY KEY (file_hash, page)
+                )
+            """)
             conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
 
     def _migrate(self):
@@ -211,6 +225,19 @@ class DatabaseManager:
                 "fail_count = 0, last_updated = CURRENT_TIMESTAMP",
                 values,
             )
+            conn.execute("DELETE FROM page_texts WHERE file_hash = ?", (values["file_hash"],))
+
+    def get_pages(self, file_hash: str) -> dict[int, str]:
+        """Pages of an unfinished document that were already read."""
+        rows = self._get_connection().execute(
+            "SELECT page, text FROM page_texts WHERE file_hash = ? AND read_version = ?",
+            (file_hash, READ_VERSION))
+        return {r["page"]: r["text"] for r in rows}
+
+    def keep_page(self, file_hash: str, page: int, text: str) -> None:
+        with self._transaction() as conn:
+            conn.execute("INSERT OR REPLACE INTO page_texts VALUES (?, ?, ?, ?)",
+                         (file_hash, page, READ_VERSION, text))
 
     def record_failure(self, file_hash: str, filename: str, file_path: str,
                        file_size: int, mtime: float, error: str) -> int:
@@ -242,7 +269,9 @@ class DatabaseManager:
         with self._transaction() as conn:
             if file_hash is None:
                 conn.execute("UPDATE pdf_metadata SET index_version = 0")
+                conn.execute("DELETE FROM page_texts")
             else:
+                conn.execute("DELETE FROM page_texts WHERE file_hash = ?", (file_hash,))
                 conn.execute(
                     "UPDATE pdf_metadata SET index_version = 0 WHERE file_hash = ?", (file_hash,)
                 )
@@ -314,6 +343,8 @@ class DatabaseManager:
             deleted = conn.execute(
                 "DELETE FROM pdf_metadata WHERE file_hash NOT IN (SELECT file_hash FROM vault_files)"
             ).rowcount
+            conn.execute(
+                "DELETE FROM page_texts WHERE file_hash NOT IN (SELECT file_hash FROM vault_files)")
             moved = conn.execute("""
                 SELECT m.file_hash, MIN(f.path) AS path, f.size, f.mtime
                 FROM pdf_metadata m JOIN vault_files f ON f.file_hash = m.file_hash
@@ -333,16 +364,19 @@ class DatabaseManager:
     def get_work(self, include_outdated: bool) -> tuple[list[dict[str, Any]], int]:
         """Documents that still need reading, most urgent first, and the total.
 
-        Order: new, then failed, then outdated; newest file first within each.
+        Order: new, failed, to be read again, only a new summary needed; newest
+        file first within each.
         """
         rows = self._get_connection().execute("""
             SELECT f.file_hash, MIN(f.path) AS path, f.size, MAX(f.mtime) AS mtime,
-                   m.file_hash IS NULL AS is_new, m.error, m.fail_count, m.index_version
+                   m.file_hash IS NULL AS is_new, m.error, m.fail_count, m.index_version,
+                   COALESCE(m.full_text, '') != '' AS has_text
             FROM vault_files f LEFT JOIN pdf_metadata m ON m.file_hash = f.file_hash
             GROUP BY f.file_hash
         """).fetchall()
         work = []
         for row in rows:
+            summary_only = bool(row["has_text"]) and READ_VERSION <= row["index_version"] < INDEX_VERSION
             if row["is_new"]:
                 rank = 0
             elif row["error"]:
@@ -350,11 +384,12 @@ class DatabaseManager:
                     continue
                 rank = 1
             elif include_outdated and row["index_version"] < INDEX_VERSION:
-                rank = 2
+                rank = 3 if summary_only else 2
             else:
                 continue
             work.append({"file_hash": row["file_hash"], "path": row["path"], "size": row["size"],
-                         "mtime": row["mtime"] or 0, "rank": rank})
+                         "mtime": row["mtime"] or 0, "rank": rank,
+                         "summary_only": summary_only})
         work.sort(key=lambda w: (w["rank"], -w["mtime"], w["path"]))
         return work, len(rows)
 
